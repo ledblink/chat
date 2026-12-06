@@ -1,0 +1,3143 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <EEPROM.h>
+#include <LittleFS.h>
+#include <math.h>
+
+#define RT_BTN D3
+#define OK_BTN D4
+#define DN_BTN D5
+#define LT_BTN D6
+#define UP_BTN D7
+
+#define DEBOUNCE_MS 25
+#define HOLD_DELAY 350
+#define REPEAT_INTERVAL 150
+
+#define CELL_SIZE 4
+#define GRID_W 31
+#define GRID_H 12
+#define MAX_SNAKE_LENGTH (GRID_W * GRID_H)
+
+#define START_SPEED 280
+#define MIN_SPEED 100
+#define SPEED_STEP 10
+#define SPEED_SCORE_STEP 3
+
+#define MAX_WIFI_NETWORKS 30
+#define WIFI_VISIBLE_ITEMS 5
+#define WIFI_LIST_WIDTH 18
+#define WIFI_DETAIL_WIDTH 20
+
+#define MAX_SAVED_NETWORKS 8
+#define WIFI_CONNECT_TIMEOUT 20000
+#define EEPROM_MAGIC 0x57494649
+
+#define DEVICE_NAME "SHITBOX"
+#define FIRMWARE_VERSION "1.0.0"
+
+#define FILE_BROWSER_VISIBLE_ITEMS 4
+
+Adafruit_SH1106G display(128, 64, &Wire, -1);
+ESP8266WebServer server(80);
+
+const char* homeItems[] = {
+    "Games",
+    "Apps",
+    "Settings"
+};
+
+const char* gameItems[] = {
+    "Snake"
+};
+
+const char* appItems[] = {
+    "Calculator",
+    "File Browser",
+    "File Uploader"
+};
+
+const char* settingsItems[] = {
+    "WiFi",
+    "Web Server"
+};
+
+const int homeItemCount = sizeof(homeItems) / sizeof(homeItems[0]);
+const int gameItemCount = sizeof(gameItems) / sizeof(gameItems[0]);
+const int appsItemCount = sizeof(appItems) / sizeof(appItems[0]);
+const int settingsItemCount = sizeof(settingsItems) / sizeof(settingsItems[0]);
+
+enum MenuLocation {
+    HOME,
+    GAMES,
+    APPS,
+    SETTINGS
+};
+
+enum WifiView {
+    WIFI_SCAN_LIST,
+    WIFI_DETAILS,
+    WIFI_SAVED_LIST,
+    WIFI_PASSWORD,
+    WIFI_CONFIRM_FORGET,
+    WIFI_CONNECTING,
+    WIFI_RESULT,
+    WIFI_CONNECTED_INFO
+};
+
+enum WebMode {
+    WEB_DEFAULT,
+    WEB_CUSTOM
+};
+
+struct SavedNetwork {
+    char ssid[33];
+    char password[64];
+};
+
+struct WifiStorage {
+    uint32_t magic;
+    uint8_t count;
+    SavedNetwork networks[MAX_SAVED_NETWORKS];
+    char autoConnectSSID[33];
+};
+
+WifiStorage wifiStorage;
+
+MenuLocation menuLocation = HOME;
+WifiView wifiView = WIFI_SCAN_LIST;
+
+WebMode webMode = WEB_DEFAULT;
+
+int selected = 0;
+int menuSelections[4] = {0, 0, 0, 0};
+
+bool inGame = false;
+bool inCalculator = false;
+bool inFileBrowser = false;
+bool inFileUploader = false;
+bool inWebServerSettings = false;
+
+bool screenDirty = true;
+
+bool webServerEnabled = false;
+bool webServerRoutesRegistered = false;
+
+bool fileBrowserShowingFile = false;
+String fileBrowserPath = "/user";
+String fileBrowserSelectedFile = "";
+size_t fileBrowserSelectedFileSize = 0;
+
+int fileBrowserSelected = 0;
+int fileBrowserScroll = 0;
+
+int webSettingsSelected = 0;
+
+File uploadFile;
+bool uploadFailed = false;
+int uploadCount = 0;
+String uploadErrorMessage = "";
+
+uint8_t calculatorDigits[2][11] = {};
+bool calculatorNegative[2] = {false, false};
+
+int calculatorOperator = 0;
+int calculatorCursor = 0;
+
+bool calculatorHasResult = false;
+double calculatorResult = 0;
+bool calculatorMathError = false;
+
+const char* calculatorOperators[] = {
+    "+", "-", "*", "/", "^", "SQRT(A)"
+};
+
+const int CALCULATOR_OPERATOR_COUNT =
+    sizeof(calculatorOperators) / sizeof(calculatorOperators[0]);
+
+bool paused = true;
+bool gameOver = false;
+
+bool wifiScannerOpen = false;
+bool wifiScanning = false;
+bool wifiScanFailed = false;
+bool wifiConnecting = false;
+bool wifiPasswordError = false;
+bool wifiSaveSucceeded = false;
+
+String wifiNetworks[MAX_WIFI_NETWORKS];
+bool wifiEncrypted[MAX_WIFI_NETWORKS];
+
+String wifiPasswordInput;
+String wifiPendingSSID;
+String wifiPendingPassword;
+String wifiResultMessage;
+String wifiForgetSSID;
+
+WifiView wifiForgetReturnView = WIFI_SCAN_LIST;
+int wifiConfirmSelection = 1;
+
+int wifiNetworkCount = 0;
+int wifiSelectedNetwork = 0;
+int wifiSelected = 0;
+int wifiScroll = 0;
+int wifiDetailsScroll = 0;
+int wifiDetailAction = 0;
+int wifiConnectedSelection = 0;
+int wifiSavedSelected = 0;
+int wifiSavedScroll = 0;
+int wifiPasswordChar = 65;
+
+unsigned long wifiConnectStart = 0;
+
+unsigned long welcomeStart;
+unsigned long lastSnakeUpdate = 0;
+
+const uint8_t buttons[] = {
+    OK_BTN, UP_BTN, DN_BTN, LT_BTN, RT_BTN
+};
+
+bool buttonState[5] = {HIGH, HIGH, HIGH, HIGH, HIGH};
+bool lastReading[5] = {HIGH, HIGH, HIGH, HIGH, HIGH};
+
+unsigned long lastDebounce[5] = {0, 0, 0, 0, 0};
+unsigned long pressStart[5] = {0, 0, 0, 0, 0};
+unsigned long nextRepeat[5] = {0, 0, 0, 0, 0};
+
+uint16_t snake[MAX_SNAKE_LENGTH];
+uint16_t snakeLength = 3;
+
+uint16_t food;
+
+int8_t directionX = 1;
+int8_t directionY = 0;
+
+uint16_t score = 0;
+
+// --------------------------------------------------
+// GENERAL
+// --------------------------------------------------
+
+String htmlEscape(String input) {
+    input.replace("&", "&amp;");
+    input.replace("<", "&lt;");
+    input.replace(">", "&gt;");
+    input.replace("\"", "&quot;");
+    input.replace("'", "&#39;");
+    return input;
+}
+
+String formatBytes(size_t bytes) {
+    if (bytes < 1024) {
+        return String(bytes) + " B";
+    }
+
+    if (bytes < 1024 * 1024) {
+        return String(bytes / 1024.0, 2) + " KB";
+    }
+
+    return String(bytes / 1048576.0, 2) + " MB";
+}
+
+String getUptime() {
+    unsigned long seconds = millis() / 1000;
+
+    unsigned long days = seconds / 86400;
+    seconds %= 86400;
+
+    unsigned long hours = seconds / 3600;
+    seconds %= 3600;
+
+    unsigned long minutes = seconds / 60;
+    seconds %= 60;
+
+    char buffer[40];
+
+    snprintf(
+        buffer,
+        sizeof(buffer),
+        "%lu days, %02lu:%02lu:%02lu",
+        days,
+        hours,
+        minutes,
+        seconds
+    );
+
+    return String(buffer);
+}
+
+String getWifiStatusText() {
+    switch (WiFi.status()) {
+        case WL_CONNECTED:
+            return "Connected";
+
+        case WL_NO_SSID_AVAIL:
+            return "Network unavailable";
+
+        case WL_CONNECT_FAILED:
+            return "Connection failed";
+
+        case WL_CONNECTION_LOST:
+            return "Connection lost";
+
+        case WL_DISCONNECTED:
+            return "Disconnected";
+
+        default:
+            return "Unknown";
+    }
+}
+
+String getDeviceIP() {
+    if (WiFi.status() != WL_CONNECTED) {
+        return "Unavailable";
+    }
+
+    return WiFi.localIP().toString();
+}
+
+String getWebAddress() {
+    if (WiFi.status() != WL_CONNECTED) {
+        return "WiFi not connected";
+    }
+
+    return "http://" + WiFi.localIP().toString() + "/";
+}
+
+unsigned long getSnakeSpeed() {
+    int speed = START_SPEED - (score / SPEED_SCORE_STEP) * SPEED_STEP;
+
+    if (speed < MIN_SPEED) {
+        speed = MIN_SPEED;
+    }
+
+    return speed;
+}
+
+int getMenuItemCount() {
+    switch (menuLocation) {
+        case HOME:
+            return homeItemCount;
+
+        case GAMES:
+            return gameItemCount;
+
+        case APPS:
+            return appsItemCount;
+
+        case SETTINGS:
+            return settingsItemCount;
+    }
+
+    return 0;
+}
+
+const char* getMenuItem(int index) {
+    switch (menuLocation) {
+        case HOME:
+            return homeItems[index];
+
+        case GAMES:
+            return gameItems[index];
+
+        case APPS:
+            return appItems[index];
+
+        case SETTINGS:
+            return settingsItems[index];
+    }
+
+    return nullptr;
+}
+
+const char* getMenuTitle() {
+    switch (menuLocation) {
+        case HOME:
+            return "Home";
+
+        case GAMES:
+            return "Games";
+
+        case APPS:
+            return "Apps";
+
+        case SETTINGS:
+            return "Settings";
+    }
+
+    return "";
+}
+
+void changeMenuLocation(MenuLocation newLocation) {
+    menuSelections[menuLocation] = selected;
+    menuLocation = newLocation;
+    selected = menuSelections[menuLocation];
+
+    int itemCount = getMenuItemCount();
+
+    if (selected >= itemCount) {
+        selected = itemCount > 0 ? itemCount - 1 : 0;
+    }
+
+    screenDirty = true;
+}
+
+bool buttonTriggered(int index, bool autoRepeat = false) {
+    bool reading = digitalRead(buttons[index]);
+    unsigned long now = millis();
+
+    if (reading != lastReading[index]) {
+        lastDebounce[index] = now;
+        lastReading[index] = reading;
+    }
+
+    if (now - lastDebounce[index] >= DEBOUNCE_MS) {
+        if (reading != buttonState[index]) {
+            buttonState[index] = reading;
+
+            if (buttonState[index] == LOW) {
+                pressStart[index] = now;
+                nextRepeat[index] = now + HOLD_DELAY;
+                return true;
+            }
+        }
+    }
+
+    if (autoRepeat && buttonState[index] == LOW) {
+        if (now - pressStart[index] >= HOLD_DELAY &&
+            (long)(now - nextRepeat[index]) >= 0) {
+
+            nextRepeat[index] = now + REPEAT_INTERVAL;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void drawCenteredText(const char* text, int y, int size) {
+    display.setTextSize(size);
+
+    int16_t x1, y1;
+    uint16_t w, h;
+
+    display.getTextBounds(text, 0, y, &x1, &y1, &w, &h);
+
+    int x = (128 - w) / 2;
+
+    display.setCursor(x, y);
+    display.println(text);
+}
+
+void drawWelcome() {
+    display.clearDisplay();
+    display.setTextColor(SH110X_WHITE);
+
+    drawCenteredText("SHITBOX", 12, 2);
+    drawCenteredText("ESP8266", 38, 1);
+
+    display.display();
+}
+
+void drawMenuTopBar() {
+    display.fillRect(1, 1, 126, 10, SH110X_WHITE);
+
+    display.setTextSize(1);
+    display.setTextColor(SH110X_BLACK);
+    display.setCursor(3, 2);
+    display.print(getMenuTitle());
+}
+
+void drawMenu() {
+    display.clearDisplay();
+    drawMenuTopBar();
+
+    int itemCount = getMenuItemCount();
+
+    for (int i = 0; i < itemCount; i++) {
+        int y = 14 + i * 10;
+
+        display.setTextColor(SH110X_WHITE);
+        display.setCursor(4, y + 1);
+
+        display.print(i == selected ? "> " : "  ");
+        display.print(getMenuItem(i));
+    }
+
+    display.display();
+}
+
+// --------------------------------------------------
+// DEFAULT WEB PAGE
+// --------------------------------------------------
+
+String getDefaultHTML() {
+    String page;
+    page.reserve(6500);
+
+    String ssid = WiFi.status() == WL_CONNECTED
+        ? htmlEscape(WiFi.SSID())
+        : "Not connected";
+
+    String ip = WiFi.status() == WL_CONNECTED
+        ? WiFi.localIP().toString()
+        : "Unavailable";
+
+    String gateway = WiFi.status() == WL_CONNECTED
+        ? WiFi.gatewayIP().toString()
+        : "Unavailable";
+
+    String subnet = WiFi.status() == WL_CONNECTED
+        ? WiFi.subnetMask().toString()
+        : "Unavailable";
+
+    String mac = WiFi.macAddress();
+
+    String rssi = WiFi.status() == WL_CONNECTED
+        ? String(WiFi.RSSI()) + " dBm"
+        : "Unavailable";
+
+    page += F(
+        "<!DOCTYPE html>"
+        "<html lang='en'>"
+        "<head>"
+        "<meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        "<title>SHITBOX - Device information</title>"
+        "<style>"
+        "body{font-family:Arial,sans-serif;background:#eee;color:#222;margin:20px;}"
+        "h1{font-size:24px;margin-bottom:5px;}"
+        "h2{font-size:18px;margin-top:20px;}"
+        ".subtitle{color:#555;font-size:13px;}"
+        ".tabs{margin-top:20px;border-bottom:1px solid #888;padding-bottom:8px;}"
+        ".tabs a{margin-right:15px;color:#00e;text-decoration:underline;}"
+        "table{border-collapse:collapse;width:100%;max-width:850px;background:white;}"
+        "td,th{border:1px solid #aaa;padding:7px;text-align:left;}"
+        "th{background:#ddd;}"
+        "td:first-child{width:200px;background:#f5f5f5;}"
+        "a{color:#00e;}"
+        ".status{color:green;font-weight:bold;}"
+        "footer{margin-top:30px;border-top:1px solid #aaa;padding-top:10px;color:#555;font-size:12px;}"
+        "</style>"
+        "</head>"
+        "<body>"
+        "<h1>SHITBOX</h1>"
+        "<div class='subtitle'>ESP8266 device information page</div>"
+        "<div class='status'>Device online</div>"
+        "<div class='tabs'>"
+        "<a href='#overview'>Overview</a>"
+        "<a href='#system'>System</a>"
+        "<a href='#network'>Network</a>"
+        "<a href='#hardware'>Hardware</a>"
+        "<a href='#runtime'>Runtime</a>"
+        "</div>"
+    );
+
+    page += F("<h2 id='overview'>Overview</h2>");
+    page += F(
+        "<p>"
+        "SHITBOX is an ESP8266-based device with an OLED display, "
+        "physical controls and Wi-Fi connectivity."
+        "</p>"
+    );
+
+    page += F("<h2 id='system'>System information</h2>");
+    page += F("<table>");
+    page += F("<tr><th>Property</th><th>Value</th></tr>");
+
+    page += F("<tr><td>Device</td><td>");
+    page += DEVICE_NAME;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Firmware</td><td>");
+    page += FIRMWARE_VERSION;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Platform</td><td>");
+    page += ESP.getFullVersion();
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Chip ID</td><td>");
+    page += String(ESP.getChipId(), HEX);
+    page += F("</td></tr>");
+
+    page += F("<tr><td>CPU frequency</td><td>");
+    page += String(ESP.getCpuFreqMHz());
+    page += F(" MHz</td></tr>");
+
+    page += F("<tr><td>Flash size</td><td>");
+    page += formatBytes(ESP.getFlashChipRealSize());
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Flash speed</td><td>");
+    page += String(ESP.getFlashChipSpeed() / 1000000.0, 1);
+    page += F(" MHz</td></tr>");
+
+    page += F("<tr><td>Free heap</td><td>");
+    page += formatBytes(ESP.getFreeHeap());
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Sketch size</td><td>");
+    page += formatBytes(ESP.getSketchSize());
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Free sketch space</td><td>");
+    page += formatBytes(ESP.getFreeSketchSpace());
+    page += F("</td></tr>");
+
+    page += F("</table>");
+
+    page += F("<h2 id='network'>Network information</h2>");
+    page += F("<table>");
+    page += F("<tr><th>Property</th><th>Value</th></tr>");
+
+    page += F("<tr><td>Status</td><td>");
+    page += getWifiStatusText();
+    page += F("</td></tr>");
+
+    page += F("<tr><td>SSID</td><td>");
+    page += ssid;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>IP address</td><td>");
+    page += ip;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Gateway</td><td>");
+    page += gateway;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Subnet mask</td><td>");
+    page += subnet;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>MAC address</td><td>");
+    page += mac;
+    page += F("</td></tr>");
+
+    page += F("<tr><td>Signal strength</td><td>");
+    page += rssi;
+    page += F("</td></tr>");
+
+    page += F("</table>");
+
+    page += F("<h2 id='hardware'>Hardware</h2>");
+    page += F("<table>");
+    page += F("<tr><th>Component</th><th>Information</th></tr>");
+    page += F("<tr><td>Microcontroller</td><td>ESP8266</td></tr>");
+    page += F("<tr><td>Display</td><td>SH1106 / 128x64 OLED</td></tr>");
+    page += F("<tr><td>Display interface</td><td>I2C</td></tr>");
+    page += F("<tr><td>Web server</td><td>ESP8266WebServer</td></tr>");
+    page += F("<tr><td>HTTP port</td><td>80</td></tr>");
+    page += F("</table>");
+
+    page += F("<h2 id='runtime'>Runtime</h2>");
+    page += F("<table>");
+    page += F("<tr><th>Property</th><th>Value</th></tr>");
+    page += F("<tr><td>Uptime</td><td>");
+    page += getUptime();
+    page += F("</td></tr>");
+    page += F("</table>");
+
+    page += F(
+        "<footer>"
+        "SHITBOX - ESP8266 mini system<br>"
+        "Generated directly by the device"
+        "</footer>"
+        "</body></html>"
+    );
+
+    return page;
+}
+
+// --------------------------------------------------
+// WEB SERVER
+// --------------------------------------------------
+
+String getContentType(String filename) {
+    filename.toLowerCase();
+
+    if (filename.endsWith(".htm") || filename.endsWith(".html")) {
+        return "text/html";
+    }
+
+    if (filename.endsWith(".css")) {
+        return "text/css";
+    }
+
+    if (filename.endsWith(".js")) {
+        return "application/javascript";
+    }
+
+    if (filename.endsWith(".json")) {
+        return "application/json";
+    }
+
+    if (filename.endsWith(".png")) {
+        return "image/png";
+    }
+
+    if (filename.endsWith(".jpg") || filename.endsWith(".jpeg")) {
+        return "image/jpeg";
+    }
+
+    if (filename.endsWith(".gif")) {
+        return "image/gif";
+    }
+
+    if (filename.endsWith(".svg")) {
+        return "image/svg+xml";
+    }
+
+    if (filename.endsWith(".ico")) {
+        return "image/x-icon";
+    }
+
+    if (filename.endsWith(".txt")) {
+        return "text/plain";
+    }
+
+    if (filename.endsWith(".xml")) {
+        return "text/xml";
+    }
+
+    if (filename.endsWith(".pdf")) {
+        return "application/pdf";
+    }
+
+    if (filename.endsWith(".woff")) {
+        return "font/woff";
+    }
+
+    if (filename.endsWith(".woff2")) {
+        return "font/woff2";
+    }
+
+    if (filename.endsWith(".ttf")) {
+        return "font/ttf";
+    }
+
+    return "application/octet-stream";
+}
+
+void handleDefaultPage() {
+    server.send(
+        200,
+        "text/html; charset=utf-8",
+        getDefaultHTML()
+    );
+}
+
+void handleCustomFile() {
+    String uri = server.uri();
+
+    if (uri.indexOf("..") >= 0 ||
+        uri.indexOf('\\') >= 0 ||
+        uri.indexOf('\0') >= 0) {
+
+        server.send(400, "text/plain", "Invalid path");
+        return;
+    }
+
+    String path = "/user" + uri;
+
+    if (path == "/user/") {
+        path = "/user/index.html";
+    }
+
+    if (LittleFS.exists(path)) {
+        File file = LittleFS.open(path, "r");
+
+        if (file && !file.isDirectory()) {
+            server.streamFile(file, getContentType(path));
+            file.close();
+            return;
+        }
+
+        if (file) {
+            file.close();
+        }
+    }
+
+    if (LittleFS.exists(path + "/index.html")) {
+        path += "/index.html";
+
+        File file = LittleFS.open(path, "r");
+
+        if (file) {
+            server.streamFile(file, getContentType(path));
+            file.close();
+            return;
+        }
+    }
+
+    String message;
+    message += F("<!DOCTYPE html><html><head><meta charset='UTF-8'>");
+    message += F("<meta name='viewport' content='width=device-width,initial-scale=1'>");
+    message += F("<title>404 - SHITBOX</title></head>");
+    message += F("<body style='font-family:Arial;background:#eee;padding:20px'>");
+    message += F("<h1>404 - Not Found</h1>");
+    message += F("<p>The requested file does not exist.</p>");
+    message += F("<p>Custom website files should be placed in the user directory.</p>");
+    message += F("<p>Default start file: <b>user/index.html</b></p>");
+    message += F("</body></html>");
+
+    server.send(404, "text/html; charset=utf-8", message);
+}
+
+void handleWebRequest() {
+    if (webMode == WEB_DEFAULT) {
+        server.send(404, "text/plain", "404 - Not Found");
+        return;
+    }
+
+    handleCustomFile();
+}
+
+// --------------------------------------------------
+// FILE UPLOADER
+// --------------------------------------------------
+
+String getUploaderHTML() {
+    String page;
+
+    page.reserve(2200);
+
+    page += F(
+        "<!DOCTYPE html>"
+        "<html lang='en'>"
+        "<head>"
+        "<meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>SHITBOX File Uploader</title>"
+        "<style>"
+        "body{font-family:Arial,sans-serif;background:#eee;color:#222;margin:20px;}"
+        "h1{font-size:24px;}"
+        "input,button{font-size:16px;margin:8px 0;}"
+        "button{padding:7px 14px;}"
+        "fieldset{max-width:500px;background:white;border:1px solid #999;padding:15px;}"
+        "p{line-height:1.4;}"
+        "</style>"
+        "</head>"
+        "<body>"
+        "<h1>SHITBOX File Uploader</h1>"
+        "<p>Upload files to the device.</p>"
+        "<p><b>Destination:</b> /user/web/</p>"
+        "<p>Files with the same name will be overwritten.</p>"
+        "<form method='POST' action='/upload' enctype='multipart/form-data'>"
+        "<fieldset>"
+        "<legend>Select files</legend>"
+        "<input type='file' name='files' multiple required>"
+        "<br>"
+        "<button type='submit'>Upload</button>"
+        "</fieldset>"
+        "</form>"
+        "<p><a href='/'>Device website</a></p>"
+        "</body>"
+        "</html>"
+    );
+
+    return page;
+}
+
+void handleUploaderPage() {
+    if (!LittleFS.begin()) {
+        server.send(500, "text/plain", "LittleFS is unavailable");
+        return;
+    }
+
+    server.send(
+        200,
+        "text/html; charset=utf-8",
+        getUploaderHTML()
+    );
+}
+
+void handleUploadData() {
+    HTTPUpload& upload = server.upload();
+
+    if (upload.status == UPLOAD_FILE_START) {
+        if (uploadCount == 0) {
+            uploadFailed = false;
+            uploadErrorMessage = "";
+        }
+
+        String filename = upload.filename;
+
+        int slash = filename.lastIndexOf('/');
+        int backslash = filename.lastIndexOf('\\');
+
+        if (backslash > slash) {
+            slash = backslash;
+        }
+
+        if (slash >= 0) {
+            filename = filename.substring(slash + 1);
+        }
+
+        if (filename.length() == 0 ||
+            filename == "." ||
+            filename == ".." ||
+            filename.indexOf("..") >= 0 ||
+            filename.indexOf('/') >= 0 ||
+            filename.indexOf('\\') >= 0) {
+
+            uploadFailed = true;
+            uploadErrorMessage = "Invalid filename";
+            return;
+        }
+
+        String destination = "/user/web/" + filename;
+
+        if (uploadFile) {
+            uploadFile.close();
+        }
+
+        uploadFile = LittleFS.open(destination, "w");
+
+        if (!uploadFile) {
+            uploadFailed = true;
+            uploadErrorMessage = "Cannot create file";
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (uploadFile) {
+            size_t written = uploadFile.write(
+                upload.buf,
+                upload.currentSize
+            );
+
+            if (written != upload.currentSize) {
+                uploadFailed = true;
+                uploadErrorMessage = "Write error";
+            }
+        }
+    } else if (upload.status == UPLOAD_FILE_END) {
+        if (uploadFile) {
+            uploadFile.close();
+            uploadCount++;
+        }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        if (uploadFile) {
+            uploadFile.close();
+        }
+
+        uploadFailed = true;
+        uploadErrorMessage = "Upload aborted";
+    }
+}
+
+void handleUploadComplete() {
+    if (uploadFile) {
+        uploadFile.close();
+    }
+
+    String page;
+
+    page += F(
+        "<!DOCTYPE html><html><head>"
+        "<meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Upload result</title>"
+        "<style>body{font-family:Arial;background:#eee;margin:20px;}</style>"
+        "</head><body>"
+        "<h1>Upload result</h1>"
+    );
+
+    if (uploadFailed) {
+        page += F("<p><b>Upload failed.</b></p>");
+        page += F("<p>");
+        page += htmlEscape(uploadErrorMessage);
+        page += F("</p>");
+    } else if (uploadCount > 0) {
+        page += F("<p><b>Upload complete.</b></p>");
+        page += F("<p>Files uploaded: ");
+        page += String(uploadCount);
+        page += F("</p>");
+    } else {
+        page += F("<p>No files uploaded.</p>");
+    }
+
+    page += F(
+        "<p><a href='/upload'>Back to uploader</a></p>"
+        "<p><a href='/'>Device website</a></p>"
+        "</body></html>"
+    );
+
+    server.send(
+        uploadFailed ? 500 : 200,
+        "text/html; charset=utf-8",
+        page
+    );
+
+    uploadCount = 0;
+    uploadFailed = false;
+    uploadErrorMessage = "";
+}
+
+void registerWebRoutes() {
+    if (webServerRoutesRegistered) {
+        return;
+    }
+
+    server.on("/", HTTP_GET, []() {
+        if (webMode == WEB_DEFAULT) {
+            handleDefaultPage();
+        } else {
+            handleCustomFile();
+        }
+    });
+
+    server.on("/upload", HTTP_GET, handleUploaderPage);
+
+    server.on(
+        "/upload",
+        HTTP_POST,
+        handleUploadComplete,
+        handleUploadData
+    );
+
+    server.onNotFound(handleWebRequest);
+
+    webServerRoutesRegistered = true;
+}
+
+void startWebServer() {
+    if (webServerEnabled) {
+        return;
+    }
+
+    registerWebRoutes();
+
+    server.begin();
+    webServerEnabled = true;
+}
+
+void stopWebServer() {
+    if (!webServerEnabled) {
+        return;
+    }
+
+    server.stop();
+    webServerEnabled = false;
+}
+
+// --------------------------------------------------
+// WEB SERVER OLED SETTINGS
+// --------------------------------------------------
+
+void drawWebServerSettings() {
+    display.clearDisplay();
+    drawWifiTopBar("Web Server");
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    display.setCursor(3, 14);
+    display.print(webSettingsSelected == 0 ? "> " : "  ");
+    display.print(webMode == WEB_DEFAULT ? "[x] " : "[ ] ");
+    display.print("Default");
+
+    display.setCursor(3, 25);
+    display.print(webSettingsSelected == 1 ? "> " : "  ");
+    display.print(webMode == WEB_CUSTOM ? "[x] " : "[ ] ");
+    display.print("Custom");
+
+    display.setCursor(3, 37);
+    display.print(webSettingsSelected == 2 ? "> " : "  ");
+    display.print(webServerEnabled ? "[ STOP ]" : "[ RUN ]");
+
+    display.setCursor(3, 50);
+
+    if (WiFi.status() == WL_CONNECTED) {
+        String address = getWebAddress();
+
+        if (address.length() > 21) {
+            address = address.substring(0, 21);
+        }
+
+        display.print(address);
+    } else {
+        display.print("WiFi not connected");
+    }
+
+    display.display();
+}
+
+// --------------------------------------------------
+// FILE BROWSER
+// --------------------------------------------------
+
+void ensureUserDirectories() {
+    if (!LittleFS.exists("/user")) {
+        LittleFS.mkdir("/user");
+    }
+
+    if (!LittleFS.exists("/user/web")) {
+        LittleFS.mkdir("/user/web");
+    }
+
+    if (!LittleFS.exists("/user/web/.keep")) {
+        File file = LittleFS.open("/user/web/.keep", "w");
+
+        if (file) {
+            file.println("SHITBOX user web directory");
+            file.close();
+        }
+    }
+}
+
+bool getFileBrowserEntry(
+    int index,
+    String& outputName,
+    bool& outputDirectory,
+    size_t& outputSize
+) {
+    for (int pass = 0; pass < 2; pass++) {
+        Dir dir = LittleFS.openDir(fileBrowserPath);
+
+        int current = 0;
+
+        while (dir.next()) {
+            String name = dir.fileName();
+
+            if (name.startsWith(".")) {
+                continue;
+            }
+
+            bool isDirectory = dir.isDirectory();
+
+            if ((pass == 0 && !isDirectory) ||
+                (pass == 1 && isDirectory)) {
+                continue;
+            }
+
+            if (current == index) {
+                outputName = name;
+                outputDirectory = isDirectory;
+                outputSize = dir.fileSize();
+                return true;
+            }
+
+            current++;
+        }
+
+        index -= current;
+    }
+
+    return false;
+}
+
+String getFileBrowserName(int index) {
+    String name;
+    bool directory = false;
+    size_t size = 0;
+
+    if (getFileBrowserEntry(index, name, directory, size)) {
+        return name;
+    }
+
+    return "";
+}
+
+bool isFileBrowserDirectory(int index) {
+    String name;
+    bool directory = false;
+    size_t size = 0;
+
+    if (getFileBrowserEntry(index, name, directory, size)) {
+        return directory;
+    }
+
+    return false;
+}
+
+size_t getFileBrowserSize(int index) {
+    String name;
+    bool directory = false;
+    size_t size = 0;
+
+    if (getFileBrowserEntry(index, name, directory, size)) {
+        return size;
+    }
+
+    return 0;
+}
+
+int getFileBrowserCount() {
+    Dir dir = LittleFS.openDir(fileBrowserPath);
+    int count = 0;
+
+    while (dir.next()) {
+        if (!dir.fileName().startsWith(".")) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+String getParentDirectory(String path) {
+    if (path == "/user") {
+        return "/user";
+    }
+
+    int slash = path.lastIndexOf('/');
+
+    if (slash <= 0) {
+        return "/user";
+    }
+
+    String parent = path.substring(0, slash);
+
+    if (parent.length() < 5) {
+        return "/user";
+    }
+
+    return parent;
+}
+
+void drawFileBrowser() {
+    display.clearDisplay();
+    drawWifiTopBar("File Browser");
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    if (fileBrowserShowingFile) {
+        display.setCursor(2, 15);
+        display.print("File:");
+
+        display.setCursor(2, 27);
+
+        String name = fileBrowserSelectedFile;
+        int slash = name.lastIndexOf('/');
+
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+
+        if (name.length() > 20) {
+            name = name.substring(0, 17) + "...";
+        }
+
+        display.print(name);
+
+        display.setCursor(2, 39);
+        display.print("Size: ");
+        display.print(formatBytes(fileBrowserSelectedFileSize));
+
+        display.setCursor(2, 55);
+        display.print("Left - Back");
+
+        display.display();
+        return;
+    }
+
+    display.setCursor(2, 13);
+
+    String shownPath = fileBrowserPath;
+
+    if (shownPath.length() > 20) {
+        shownPath = "..." + shownPath.substring(shownPath.length() - 17);
+    }
+
+    display.print(shownPath);
+
+    int count = getFileBrowserCount();
+
+    if (count == 0) {
+        display.setCursor(3, 29);
+        display.print("[empty]");
+    }
+
+    for (int i = 0; i < FILE_BROWSER_VISIBLE_ITEMS; i++) {
+        int index = fileBrowserScroll + i;
+
+        if (index >= count) {
+            break;
+        }
+
+        String name;
+        bool directory = false;
+        size_t size = 0;
+
+        if (!getFileBrowserEntry(index, name, directory, size)) {
+            continue;
+        }
+
+        if (directory) {
+            name += "/";
+        }
+
+        if (name.length() > 19) {
+            name = name.substring(0, 16) + "...";
+        }
+
+        display.setCursor(3, 24 + i * 9);
+
+        display.print(index == fileBrowserSelected ? "> " : "  ");
+        display.print(name);
+    }
+
+    display.display();
+}
+
+void enterFileBrowserItem() {
+    int count = getFileBrowserCount();
+
+    if (fileBrowserSelected < 0 ||
+        fileBrowserSelected >= count) {
+        return;
+    }
+
+    String name;
+    bool directory = false;
+    size_t size = 0;
+
+    if (!getFileBrowserEntry(
+        fileBrowserSelected,
+        name,
+        directory,
+        size
+    )) {
+        return;
+    }
+
+    if (name.length() == 0) {
+        return;
+    }
+
+    if (directory) {
+        if (fileBrowserPath.endsWith("/")) {
+            fileBrowserPath += name;
+        } else {
+            fileBrowserPath += "/" + name;
+        }
+
+        fileBrowserSelected = 0;
+        fileBrowserScroll = 0;
+    } else {
+        fileBrowserSelectedFile = fileBrowserPath + "/" + name;
+        fileBrowserSelectedFileSize = size;
+        fileBrowserShowingFile = true;
+    }
+
+    screenDirty = true;
+}
+
+// --------------------------------------------------
+// FILE UPLOADER OLED APP
+// --------------------------------------------------
+
+void drawFileUploader() {
+    display.clearDisplay();
+    drawWifiTopBar("File Uploader");
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    if (WiFi.status() != WL_CONNECTED) {
+        display.setCursor(3, 20);
+        display.print("WiFi not connected");
+
+        display.setCursor(3, 34);
+        display.print("Connect to WiFi");
+
+        display.setCursor(3, 54);
+        display.print("Left - Back");
+
+        display.display();
+        return;
+    }
+
+    display.setCursor(3, 15);
+    display.print("Uploader address:");
+
+    String ip = WiFi.localIP().toString();
+
+    display.setCursor(3, 27);
+    display.print("http://");
+    display.print(ip);
+
+    display.setCursor(3, 39);
+    display.print("/upload");
+
+    display.setCursor(3, 54);
+    display.print("Left - Back");
+
+    display.display();
+}
+
+void openFileUploader() {
+    inFileUploader = true;
+
+    if (WiFi.status() == WL_CONNECTED) {
+        startWebServer();
+    }
+
+    screenDirty = true;
+}
+
+// --------------------------------------------------
+// CALCULATOR
+// --------------------------------------------------
+
+double getCalculatorOperand(int operand) {
+    double value = 0;
+
+    for (int i = 0; i < 8; i++) {
+        value = value * 10.0 + calculatorDigits[operand][i];
+    }
+
+    double fraction = 0;
+    double place = 0.1;
+
+    for (int i = 8; i < 11; i++) {
+        fraction += calculatorDigits[operand][i] * place;
+        place *= 0.1;
+    }
+
+    value += fraction;
+
+    if (calculatorNegative[operand]) {
+        value = -value;
+    }
+
+    return value;
+}
+
+void formatCalculatorOperand(int operand, char* output, size_t outputSize) {
+    unsigned long whole = 0;
+    unsigned int fraction = 0;
+
+    for (int i = 0; i < 8; i++) {
+        whole = whole * 10UL + calculatorDigits[operand][i];
+    }
+
+    for (int i = 8; i < 11; i++) {
+        fraction = fraction * 10U + calculatorDigits[operand][i];
+    }
+
+    snprintf(
+        output,
+        outputSize,
+        "%c%08lu.%03u",
+        calculatorNegative[operand] ? '-' : ' ',
+        whole,
+        fraction
+    );
+}
+
+void drawCalculator() {
+    display.clearDisplay();
+    display.fillRect(1, 1, 126, 10, SH110X_WHITE);
+
+    display.setTextSize(1);
+    display.setTextColor(SH110X_BLACK);
+    display.setCursor(3, 2);
+    display.print("Calculator");
+
+    char operandA[16];
+    char operandB[16];
+
+    formatCalculatorOperand(0, operandA, sizeof(operandA));
+    formatCalculatorOperand(1, operandB, sizeof(operandB));
+
+    display.setTextColor(SH110X_WHITE);
+
+    display.setCursor(3, 14);
+    display.print("A: ");
+    display.print(operandA);
+
+    display.setCursor(3, 26);
+    display.print("B: ");
+    display.print(operandB);
+
+    display.setCursor(3, 38);
+    display.print("OP: ");
+    display.print(calculatorOperators[calculatorOperator]);
+
+    display.setCursor(3, 48);
+    display.print("= ");
+
+    if (calculatorHasResult) {
+        if (calculatorMathError) {
+            display.print("Math error");
+        } else {
+            char resultText[32];
+            dtostrf(calculatorResult, 1, 4, resultText);
+
+            int resultLength = strlen(resultText);
+
+            while (resultLength > 0 && resultText[resultLength - 1] == '0') {
+                resultText[--resultLength] = '\0';
+            }
+
+            if (resultLength > 0 && resultText[resultLength - 1] == '.') {
+                resultText[--resultLength] = '\0';
+            }
+
+            display.print(resultText);
+        }
+    } else {
+        display.print("OK: Calculate");
+    }
+
+    if (calculatorCursor <= 11) {
+        if (calculatorCursor == 0) {
+            display.drawFastHLine(21, 23, 5, SH110X_WHITE);
+        } else {
+            int digit = calculatorCursor - 1;
+
+            int cursorX = digit < 8
+                ? 27 + digit * 6
+                : 81 + (digit - 8) * 6;
+
+            display.drawFastHLine(cursorX, 23, 5, SH110X_WHITE);
+        }
+    } else if (calculatorCursor == 12) {
+        display.drawFastHLine(27, 47, 42, SH110X_WHITE);
+    } else {
+        if (calculatorCursor == 13) {
+            display.drawFastHLine(21, 35, 5, SH110X_WHITE);
+        } else {
+            int digit = calculatorCursor - 14;
+
+            int cursorX = digit < 8
+                ? 27 + digit * 6
+                : 81 + (digit - 8) * 6;
+
+            display.drawFastHLine(cursorX, 35, 5, SH110X_WHITE);
+        }
+    }
+
+    display.setCursor(3, 56);
+    display.print("L/R Move U/D Edit OK");
+
+    display.display();
+}
+
+void calculateExpression() {
+    const double MAX_RESULT = 99999999.999;
+    const double DISPLAY_FACTOR = 10000.0;
+
+    double first = getCalculatorOperand(0);
+    double second = getCalculatorOperand(1);
+
+    calculatorMathError = false;
+    calculatorResult = 0;
+
+    switch (calculatorOperator) {
+        case 0:
+            calculatorResult = first + second;
+            break;
+
+        case 1:
+            calculatorResult = first - second;
+            break;
+
+        case 2:
+            calculatorResult = first * second;
+            break;
+
+        case 3:
+            if (second == 0.0) {
+                calculatorMathError = true;
+            } else {
+                calculatorResult = first / second;
+            }
+            break;
+
+        case 4:
+            calculatorResult = pow(first, second);
+            break;
+
+        case 5:
+            if (first < 0.0) {
+                calculatorMathError = true;
+            } else {
+                calculatorResult = sqrt(first);
+            }
+            break;
+
+        default:
+            calculatorMathError = true;
+            break;
+    }
+
+    if (!calculatorMathError) {
+        if (isnan(calculatorResult) || isinf(calculatorResult)) {
+            calculatorMathError = true;
+        }
+    }
+
+    if (!calculatorMathError) {
+        if (fabs(calculatorResult) > MAX_RESULT) {
+            calculatorMathError = true;
+        }
+    }
+
+    if (!calculatorMathError) {
+        double roundedResult =
+            round(calculatorResult * DISPLAY_FACTOR) / DISPLAY_FACTOR;
+
+        if (calculatorResult != 0.0 && roundedResult == 0.0) {
+            calculatorMathError = true;
+        }
+
+        if (fabs(roundedResult) > MAX_RESULT) {
+            calculatorMathError = true;
+        }
+    }
+
+    calculatorHasResult = true;
+}
+
+// --------------------------------------------------
+// SNAKE
+// --------------------------------------------------
+
+void drawTopBar() {
+    display.fillRect(1, 1, 126, 10, SH110X_WHITE);
+
+    display.setTextSize(1);
+    display.setTextColor(SH110X_BLACK);
+
+    display.setCursor(2, 2);
+    display.print("Snake");
+
+    char scoreText[12];
+    snprintf(scoreText, sizeof(scoreText), "%u", score);
+
+    int16_t x1, y1;
+    uint16_t w, h;
+
+    display.getTextBounds(scoreText, 0, 2, &x1, &y1, &w, &h);
+
+    display.setCursor(126 - w, 2);
+    display.print(scoreText);
+}
+
+void drawSnakeGame() {
+    display.clearDisplay();
+    drawTopBar();
+
+    if (paused || gameOver) {
+        display.setTextColor(SH110X_WHITE);
+
+        if (gameOver) {
+            drawCenteredText("Game Over", 23, 1);
+            drawCenteredText("OK - Restart", 35, 1);
+            drawCenteredText("Left - Exit", 47, 1);
+        } else {
+            drawCenteredText("Paused", 27, 1);
+            drawCenteredText("Left to exit", 41, 1);
+        }
+
+        display.display();
+        return;
+    }
+
+    int foodX = food % GRID_W;
+    int foodY = food / GRID_W;
+
+    display.fillRect(
+        1 + foodX * CELL_SIZE,
+        13 + foodY * CELL_SIZE,
+        CELL_SIZE,
+        CELL_SIZE,
+        SH110X_WHITE
+    );
+
+    for (int i = 0; i < snakeLength; i++) {
+        int x = snake[i] % GRID_W;
+        int y = snake[i] / GRID_W;
+
+        display.fillRect(
+            1 + x * CELL_SIZE,
+            13 + y * CELL_SIZE,
+            CELL_SIZE,
+            CELL_SIZE,
+            SH110X_WHITE
+        );
+    }
+
+    display.display();
+}
+
+void startSnake() {
+    snakeLength = 3;
+
+    int startX = GRID_W / 2;
+    int startY = GRID_H / 2;
+
+    snake[0] = startY * GRID_W + startX;
+    snake[1] = startY * GRID_W + startX - 1;
+    snake[2] = startY * GRID_W + startX - 2;
+
+    directionX = 1;
+    directionY = 0;
+
+    score = 0;
+    paused = true;
+    gameOver = false;
+
+    bool occupied;
+
+    do {
+        food = random(0, MAX_SNAKE_LENGTH);
+        occupied = false;
+
+        for (int i = 0; i < snakeLength; i++) {
+            if (snake[i] == food) {
+                occupied = true;
+                break;
+            }
+        }
+    } while (occupied);
+
+    lastSnakeUpdate = millis();
+    screenDirty = true;
+}
+
+void changeDirection(int8_t newX, int8_t newY) {
+    if (newX == -directionX && newY == -directionY) {
+        return;
+    }
+
+    directionX = newX;
+    directionY = newY;
+}
+
+void updateSnake() {
+    int headX = snake[0] % GRID_W;
+    int headY = snake[0] / GRID_W;
+
+    int newX = headX + directionX;
+    int newY = headY + directionY;
+
+    if (newX < 0 || newX >= GRID_W ||
+        newY < 0 || newY >= GRID_H) {
+        gameOver = true;
+        paused = true;
+        screenDirty = true;
+        return;
+    }
+
+    uint16_t newHead = newY * GRID_W + newX;
+    bool eating = (newHead == food);
+
+    int collisionLimit = eating ? snakeLength : snakeLength - 1;
+
+    for (int i = 0; i < collisionLimit; i++) {
+        if (snake[i] == newHead) {
+            gameOver = true;
+            paused = true;
+            screenDirty = true;
+            return;
+        }
+    }
+
+    if (eating && snakeLength < MAX_SNAKE_LENGTH) {
+        snakeLength++;
+        score++;
+    }
+
+    for (int i = snakeLength - 1; i > 0; i--) {
+        snake[i] = snake[i - 1];
+    }
+
+    snake[0] = newHead;
+
+    if (eating) {
+        bool occupied;
+
+        do {
+            food = random(0, MAX_SNAKE_LENGTH);
+            occupied = false;
+
+            for (int i = 0; i < snakeLength; i++) {
+                if (snake[i] == food) {
+                    occupied = true;
+                    break;
+                }
+            }
+        } while (occupied);
+    }
+
+    screenDirty = true;
+}
+
+// --------------------------------------------------
+// WIFI STORAGE
+// --------------------------------------------------
+
+int findSavedNetwork(const String& ssid) {
+    for (int i = 0; i < wifiStorage.count; i++) {
+        if (ssid == wifiStorage.networks[i].ssid) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+void saveWifiStorage() {
+    EEPROM.put(0, wifiStorage);
+    EEPROM.commit();
+}
+
+void loadWifiStorage() {
+    EEPROM.begin(sizeof(WifiStorage));
+    EEPROM.get(0, wifiStorage);
+
+    if (wifiStorage.magic != EEPROM_MAGIC ||
+        wifiStorage.count > MAX_SAVED_NETWORKS) {
+
+        memset(&wifiStorage, 0, sizeof(wifiStorage));
+
+        wifiStorage.magic = EEPROM_MAGIC;
+        wifiStorage.count = 0;
+        wifiStorage.autoConnectSSID[0] = '\0';
+
+        saveWifiStorage();
+    } else {
+        wifiStorage.autoConnectSSID[
+            sizeof(wifiStorage.autoConnectSSID) - 1
+        ] = '\0';
+
+        if ((uint8_t)wifiStorage.autoConnectSSID[0] == 0xFF) {
+            wifiStorage.autoConnectSSID[0] = '\0';
+        }
+    }
+}
+
+bool saveNetwork(const String& ssid, const String& password) {
+    int index = findSavedNetwork(ssid);
+
+    if (index < 0) {
+        if (wifiStorage.count >= MAX_SAVED_NETWORKS) {
+            return false;
+        }
+
+        index = wifiStorage.count;
+        wifiStorage.count++;
+    }
+
+    memset(&wifiStorage.networks[index], 0, sizeof(SavedNetwork));
+
+    ssid.toCharArray(
+        wifiStorage.networks[index].ssid,
+        sizeof(wifiStorage.networks[index].ssid)
+    );
+
+    password.toCharArray(
+        wifiStorage.networks[index].password,
+        sizeof(wifiStorage.networks[index].password)
+    );
+
+    saveWifiStorage();
+    return true;
+}
+
+void forgetNetwork(int index) {
+    if (index < 0 || index >= wifiStorage.count) {
+        return;
+    }
+
+    for (int i = index; i < wifiStorage.count - 1; i++) {
+        wifiStorage.networks[i] = wifiStorage.networks[i + 1];
+    }
+
+    memset(
+        &wifiStorage.networks[wifiStorage.count - 1],
+        0,
+        sizeof(SavedNetwork)
+    );
+
+    wifiStorage.count--;
+    saveWifiStorage();
+}
+
+String truncateSSID(String ssid, int maxChars) {
+    if (ssid.length() <= maxChars) {
+        return ssid;
+    }
+
+    int suffixLength = 5;
+    int prefixLength = maxChars - 3 - suffixLength;
+
+    if (prefixLength < 1) {
+        prefixLength = 1;
+    }
+
+    return ssid.substring(0, prefixLength) +
+           "..." +
+           ssid.substring(ssid.length() - suffixLength);
+}
+
+// --------------------------------------------------
+// WIFI DISPLAY
+// --------------------------------------------------
+
+void drawWifiTopBar(const char* title) {
+    display.fillRect(1, 1, 126, 10, SH110X_WHITE);
+
+    display.setTextSize(1);
+    display.setTextColor(SH110X_BLACK);
+    display.setCursor(3, 2);
+    display.print(title);
+}
+
+void drawWifiScanner() {
+    display.clearDisplay();
+    drawWifiTopBar("WiFi");
+
+    if (wifiScanning) {
+        display.setTextColor(SH110X_WHITE);
+        drawCenteredText("Scanning...", 30, 1);
+        display.display();
+        return;
+    }
+
+    if (wifiScanFailed) {
+        display.setTextColor(SH110X_WHITE);
+        drawCenteredText("Scan failed", 30, 1);
+        display.display();
+        return;
+    }
+
+    int connectedIndex = WiFi.status() == WL_CONNECTED ? 2 : -1;
+    int networkStart = WiFi.status() == WL_CONNECTED ? 3 : 2;
+    int totalItems = networkStart + wifiNetworkCount;
+
+    for (int i = 0; i < WIFI_VISIBLE_ITEMS; i++) {
+        int itemIndex = wifiScroll + i;
+
+        if (itemIndex >= totalItems) {
+            break;
+        }
+
+        int y = 14 + i * 10;
+
+        display.setTextColor(SH110X_WHITE);
+        display.setCursor(4, y + 1);
+
+        display.print(itemIndex == wifiSelected ? "> " : "  ");
+
+        if (itemIndex == 0) {
+            display.print("Refresh");
+        } else if (itemIndex == 1) {
+            display.print("Saved networks");
+        } else if (itemIndex == connectedIndex) {
+            display.print("Connected");
+        } else {
+            int networkIndex = itemIndex - networkStart;
+
+            display.print(truncateSSID(
+                wifiNetworks[networkIndex],
+                WIFI_LIST_WIDTH
+            ));
+        }
+    }
+
+    display.display();
+}
+
+void drawWifiDetails() {
+    display.clearDisplay();
+    drawWifiTopBar("Network");
+
+    String ssid = wifiNetworks[wifiSelectedNetwork];
+    bool connected = WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid;
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    display.setCursor(2, 14);
+    display.print("SSID:");
+
+    display.setCursor(2, 23);
+    display.print(truncateSSID(ssid, 20));
+
+    display.setCursor(2, 34);
+    display.print("Secured: ");
+    display.print(wifiEncrypted[wifiSelectedNetwork] ? "true" : "false");
+
+    display.setCursor(4, 45);
+    display.print(wifiDetailAction == 0 ? "> " : "  ");
+    display.print(connected ? "Disconnect" : "Connect");
+
+    int savedIndex = findSavedNetwork(ssid);
+
+    if (savedIndex >= 0) {
+        display.setCursor(4, 55);
+        display.print(wifiDetailAction == 1 ? "> " : "  ");
+        display.print("Forget");
+    }
+
+    display.display();
+}
+
+void drawWifiConnectedInfo() {
+    display.clearDisplay();
+    drawWifiTopBar("Connected");
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    display.setCursor(2, 13);
+    display.print(truncateSSID(WiFi.SSID(), 20));
+
+    display.setCursor(2, 22);
+    display.print("Signal: ");
+    display.print(WiFi.RSSI());
+    display.print(" dBm");
+
+    display.setCursor(2, 31);
+    display.print("IP: ");
+    display.print(WiFi.localIP());
+
+    display.setCursor(2, 40);
+    display.print("GW: ");
+    display.print(WiFi.gatewayIP());
+
+    display.setCursor(4, 47);
+    display.print(wifiConnectedSelection == 0 ? "> " : "  ");
+    display.print("Disconnect");
+
+    display.setCursor(4, 56);
+    display.print(wifiConnectedSelection == 1 ? "> " : "  ");
+    display.print("[ ");
+    display.print(
+        strcmp(
+            wifiStorage.autoConnectSSID,
+            WiFi.SSID().c_str()
+        ) == 0 ? "x" : " "
+    );
+    display.print(" ] Auto Conn");
+
+    display.display();
+}
+
+void drawWifiConfirmForget() {
+    display.clearDisplay();
+    drawWifiTopBar("Confirm");
+
+    display.setTextColor(SH110X_WHITE);
+
+    display.setCursor(2, 17);
+    display.print("Forget network?");
+
+    display.setCursor(2, 29);
+    display.print(truncateSSID(wifiForgetSSID, 20));
+
+    display.setCursor(4, 43);
+    display.print(wifiConfirmSelection == 0 ? "> " : "  ");
+    display.print("Yes");
+
+    display.setCursor(4, 54);
+    display.print(wifiConfirmSelection == 1 ? "> " : "  ");
+    display.print("No");
+
+    display.display();
+}
+
+void drawWifiSavedList() {
+    display.clearDisplay();
+    drawWifiTopBar("Saved networks");
+
+    if (wifiStorage.count == 0) {
+        display.setTextColor(SH110X_WHITE);
+        drawCenteredText("No saved networks", 30, 1);
+        display.display();
+        return;
+    }
+
+    for (int i = 0; i < WIFI_VISIBLE_ITEMS; i++) {
+        int itemIndex = wifiSavedScroll + i;
+
+        if (itemIndex >= wifiStorage.count) {
+            break;
+        }
+
+        int y = 14 + i * 10;
+
+        display.setTextColor(SH110X_WHITE);
+        display.setCursor(4, y + 1);
+
+        display.print(itemIndex == wifiSavedSelected ? "> " : "  ");
+        display.print(truncateSSID(
+            String(wifiStorage.networks[itemIndex].ssid),
+            WIFI_LIST_WIDTH
+        ));
+    }
+
+    display.display();
+}
+
+void drawWifiPassword() {
+    display.clearDisplay();
+    drawWifiTopBar("Enter password");
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    display.setCursor(2, 15);
+    display.print("SSID:");
+
+    display.setCursor(2, 25);
+    display.print(truncateSSID(wifiPendingSSID, 19));
+
+    display.setCursor(2, 36);
+    display.print("Password:");
+
+    display.setCursor(2, 45);
+
+    int length = wifiPasswordInput.length();
+    int visibleCharacters = 19;
+    int start = length > visibleCharacters
+        ? length - visibleCharacters
+        : 0;
+
+    if (start > 0) {
+        display.print(">");
+    }
+
+    for (int i = start; i < length; i++) {
+        display.print('*');
+    }
+
+    display.setCursor(2, 54);
+    display.print("Char: ");
+
+    if (wifiPasswordChar == 95) {
+        display.print("DONE");
+    } else if (wifiPasswordChar == 0) {
+        display.print("<SP>");
+    } else {
+        display.write((char)(wifiPasswordChar + 32));
+    }
+
+    if (wifiPasswordError) {
+        display.setCursor(75, 54);
+        display.print("Min 8!");
+    }
+
+    display.display();
+}
+
+void drawWifiConnecting() {
+    display.clearDisplay();
+    drawWifiTopBar("WiFi");
+
+    display.setTextColor(SH110X_WHITE);
+    drawCenteredText("Connecting...", 25, 1);
+
+    display.setCursor(2, 42);
+    display.print(truncateSSID(wifiPendingSSID, 20));
+
+    display.display();
+}
+
+void drawWifiResult() {
+    display.clearDisplay();
+    drawWifiTopBar("WiFi");
+
+    display.setTextColor(SH110X_WHITE);
+
+    drawCenteredText(wifiResultMessage.c_str(), 23, 1);
+
+    if (wifiSaveSucceeded) {
+        drawCenteredText("Saved", 37, 1);
+    } else if (WiFi.status() == WL_CONNECTED) {
+        drawCenteredText("Not saved", 37, 1);
+    }
+
+    drawCenteredText("Left - Back", 51, 1);
+
+    display.display();
+}
+
+// --------------------------------------------------
+// WIFI CONNECTION
+// --------------------------------------------------
+
+void startWifiScan() {
+    wifiScannerOpen = true;
+    wifiView = WIFI_SCAN_LIST;
+
+    if (wifiScanning) {
+        display.clearDisplay();
+        drawWifiTopBar("WiFi");
+        display.setTextColor(SH110X_WHITE);
+        drawCenteredText("Scanning...", 30, 1);
+        display.display();
+
+        screenDirty = false;
+        return;
+    }
+
+    wifiNetworkCount = 0;
+    wifiScanFailed = false;
+
+    wifiSelected = 0;
+    wifiScroll = 0;
+
+    wifiScanning = true;
+
+    display.clearDisplay();
+    drawWifiTopBar("WiFi");
+    display.setTextColor(SH110X_WHITE);
+    drawCenteredText("Scanning...", 30, 1);
+    display.display();
+
+    screenDirty = false;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.scanDelete();
+    WiFi.scanNetworks(true, false);
+}
+
+void updateWifiScan() {
+    if (!wifiScanning) {
+        return;
+    }
+
+    int result = WiFi.scanComplete();
+
+    if (result == WIFI_SCAN_RUNNING) {
+        return;
+    }
+
+    wifiScanning = false;
+
+    if (result == WIFI_SCAN_FAILED) {
+        wifiScanFailed = true;
+        wifiNetworkCount = 0;
+    } else {
+        wifiScanFailed = false;
+
+        wifiNetworkCount = result;
+
+        if (wifiNetworkCount > MAX_WIFI_NETWORKS) {
+            wifiNetworkCount = MAX_WIFI_NETWORKS;
+        }
+
+        for (int i = 0; i < wifiNetworkCount; i++) {
+            wifiNetworks[i] = WiFi.SSID(i);
+            wifiEncrypted[i] = WiFi.encryptionType(i) != ENC_TYPE_NONE;
+        }
+    }
+
+    WiFi.scanDelete();
+
+    if (wifiSelected > wifiNetworkCount) {
+        wifiSelected = wifiNetworkCount;
+    }
+
+    screenDirty = true;
+}
+
+void beginWifiConnection(const String& ssid, const String& password) {
+    wifiPendingSSID = ssid;
+    wifiPendingPassword = password;
+
+    wifiConnecting = true;
+    wifiConnectStart = millis();
+
+    wifiView = WIFI_CONNECTING;
+    screenDirty = true;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+
+    WiFi.begin(
+        wifiPendingSSID.c_str(),
+        wifiPendingPassword.c_str()
+    );
+}
+
+void updateWifiConnection() {
+    if (!wifiConnecting) {
+        return;
+    }
+
+    wl_status_t status = WiFi.status();
+
+    if (status == WL_CONNECTED) {
+        wifiConnecting = false;
+
+        wifiSaveSucceeded = saveNetwork(
+            wifiPendingSSID,
+            wifiPendingPassword
+        );
+
+        if (wifiScannerOpen) {
+            wifiDetailAction = 0;
+            wifiView = WIFI_DETAILS;
+            screenDirty = true;
+        }
+
+        return;
+    }
+
+    if (status == WL_CONNECT_FAILED ||
+        status == WL_NO_SSID_AVAIL ||
+        millis() - wifiConnectStart >= WIFI_CONNECT_TIMEOUT) {
+
+        wifiConnecting = false;
+        wifiSaveSucceeded = false;
+
+        if (wifiScannerOpen) {
+            wifiResultMessage = "Connect failed";
+            wifiView = WIFI_RESULT;
+            screenDirty = true;
+        }
+    }
+}
+
+void connectSelectedNetwork() {
+    String ssid = wifiNetworks[wifiSelectedNetwork];
+
+    int savedIndex = findSavedNetwork(ssid);
+
+    if (!wifiEncrypted[wifiSelectedNetwork]) {
+        beginWifiConnection(ssid, "");
+        return;
+    }
+
+    if (savedIndex >= 0) {
+        beginWifiConnection(
+            ssid,
+            String(wifiStorage.networks[savedIndex].password)
+        );
+
+        return;
+    }
+
+    wifiPendingSSID = ssid;
+    wifiPasswordInput = "";
+    wifiPasswordChar = 65;
+    wifiPasswordError = false;
+
+    wifiView = WIFI_PASSWORD;
+    screenDirty = true;
+}
+
+void startSavedAutoConnect() {
+    if (wifiStorage.autoConnectSSID[0] == '\0') {
+        return;
+    }
+
+    int index = findSavedNetwork(
+        String(wifiStorage.autoConnectSSID)
+    );
+
+    if (index < 0) {
+        wifiStorage.autoConnectSSID[0] = '\0';
+        saveWifiStorage();
+        return;
+    }
+
+    wifiPendingSSID = String(wifiStorage.networks[index].ssid);
+    wifiPendingPassword = String(wifiStorage.networks[index].password);
+
+    wifiConnecting = true;
+    wifiConnectStart = millis();
+
+    WiFi.mode(WIFI_STA);
+
+    WiFi.begin(
+        wifiPendingSSID.c_str(),
+        wifiPendingPassword.c_str()
+    );
+}
+
+void startForgetConfirmation(const String& ssid, WifiView returnView) {
+    wifiForgetSSID = ssid;
+    wifiForgetReturnView = returnView;
+    wifiConfirmSelection = 1;
+    wifiView = WIFI_CONFIRM_FORGET;
+    screenDirty = true;
+}
+
+void goHome() {
+    if (menuLocation != HOME) {
+        changeMenuLocation(HOME);
+    }
+}
+
+void closeWifiScanner() {
+    wifiScannerOpen = false;
+    screenDirty = true;
+}
+
+// --------------------------------------------------
+// SETUP
+// --------------------------------------------------
+
+void setup() {
+    for (int i = 0; i < 5; i++) {
+        pinMode(buttons[i], INPUT_PULLUP);
+    }
+
+    Wire.begin(D2, D1);
+
+    if (!display.begin(0x3C, true)) {
+        while (true) {
+            delay(100);
+        }
+    }
+
+    randomSeed(analogRead(A0));
+
+    loadWifiStorage();
+
+    if (!LittleFS.begin()) {
+        display.clearDisplay();
+        display.setTextColor(SH110X_WHITE);
+        drawCenteredText("LittleFS error", 25, 1);
+        display.display();
+
+        while (true) {
+            delay(100);
+        }
+    }
+
+    ensureUserDirectories();
+
+    WiFi.persistent(false);
+    startSavedAutoConnect();
+
+    drawWelcome();
+    welcomeStart = millis();
+}
+
+// --------------------------------------------------
+// LOOP
+// --------------------------------------------------
+
+void loop() {
+    if (millis() - welcomeStart < 3000) {
+        return;
+    }
+
+    updateWifiScan();
+    updateWifiConnection();
+
+    if (webServerEnabled) {
+        server.handleClient();
+    }
+
+    if (screenDirty) {
+        if (inGame) {
+            drawSnakeGame();
+        } else if (inCalculator) {
+            drawCalculator();
+        } else if (inFileBrowser) {
+            drawFileBrowser();
+        } else if (inFileUploader) {
+            drawFileUploader();
+        } else if (inWebServerSettings) {
+            drawWebServerSettings();
+        } else if (wifiScannerOpen) {
+            switch (wifiView) {
+                case WIFI_SCAN_LIST:
+                    drawWifiScanner();
+                    break;
+
+                case WIFI_DETAILS:
+                    drawWifiDetails();
+                    break;
+
+                case WIFI_SAVED_LIST:
+                    drawWifiSavedList();
+                    break;
+
+                case WIFI_PASSWORD:
+                    drawWifiPassword();
+                    break;
+
+                case WIFI_CONFIRM_FORGET:
+                    drawWifiConfirmForget();
+                    break;
+
+                case WIFI_CONNECTING:
+                    drawWifiConnecting();
+                    break;
+
+                case WIFI_RESULT:
+                    drawWifiResult();
+                    break;
+
+                case WIFI_CONNECTED_INFO:
+                    drawWifiConnectedInfo();
+                    break;
+            }
+        } else {
+            drawMenu();
+        }
+
+        screenDirty = false;
+    }
+
+    bool okPressed = buttonTriggered(0);
+    bool upPressed = buttonTriggered(1, !inGame);
+    bool downPressed = buttonTriggered(2, !inGame);
+    bool leftPressed = buttonTriggered(3);
+    bool rightPressed = buttonTriggered(4);
+
+    // WEB SERVER SETTINGS
+
+    if (inWebServerSettings) {
+        if (upPressed && webSettingsSelected > 0) {
+            webSettingsSelected--;
+            screenDirty = true;
+        }
+
+        if (downPressed && webSettingsSelected < 2) {
+            webSettingsSelected++;
+            screenDirty = true;
+        }
+
+        if (leftPressed) {
+            inWebServerSettings = false;
+            changeMenuLocation(SETTINGS);
+            return;
+        }
+
+        if (okPressed) {
+            if (webSettingsSelected == 0) {
+                webMode = WEB_DEFAULT;
+                screenDirty = true;
+            } else if (webSettingsSelected == 1) {
+                webMode = WEB_CUSTOM;
+                screenDirty = true;
+            } else if (webSettingsSelected == 2) {
+                if (webServerEnabled) {
+                    stopWebServer();
+                } else {
+                    startWebServer();
+                }
+
+                screenDirty = true;
+            }
+        }
+
+        return;
+    }
+
+    // FILE UPLOADER
+
+    if (inFileUploader) {
+        if (leftPressed || okPressed) {
+            inFileUploader = false;
+            changeMenuLocation(APPS);
+        }
+
+        return;
+    }
+
+    // FILE BROWSER
+
+    if (inFileBrowser) {
+        if (fileBrowserShowingFile) {
+            if (leftPressed || okPressed) {
+                fileBrowserShowingFile = false;
+                screenDirty = true;
+            }
+
+            return;
+        }
+
+        int count = getFileBrowserCount();
+
+        if (upPressed && fileBrowserSelected > 0) {
+            fileBrowserSelected--;
+            screenDirty = true;
+        }
+
+        if (downPressed && fileBrowserSelected < count - 1) {
+            fileBrowserSelected++;
+            screenDirty = true;
+        }
+
+        if (fileBrowserSelected < fileBrowserScroll) {
+            fileBrowserScroll = fileBrowserSelected;
+            screenDirty = true;
+        }
+
+        if (fileBrowserSelected >=
+            fileBrowserScroll + FILE_BROWSER_VISIBLE_ITEMS) {
+
+            fileBrowserScroll =
+                fileBrowserSelected - FILE_BROWSER_VISIBLE_ITEMS + 1;
+
+            screenDirty = true;
+        }
+
+        if (leftPressed) {
+            if (fileBrowserPath == "/user") {
+                inFileBrowser = false;
+                changeMenuLocation(APPS);
+            } else {
+                fileBrowserPath = getParentDirectory(fileBrowserPath);
+                fileBrowserSelected = 0;
+                fileBrowserScroll = 0;
+                screenDirty = true;
+            }
+
+            return;
+        }
+
+        if (okPressed) {
+            enterFileBrowserItem();
+        }
+
+        return;
+    }
+
+    // CALCULATOR
+
+    if (inCalculator) {
+        if (leftPressed) {
+            if (calculatorCursor == 0) {
+                inCalculator = false;
+                screenDirty = true;
+                return;
+            }
+
+            calculatorCursor--;
+            screenDirty = true;
+        }
+
+        if (rightPressed) {
+            if (calculatorCursor < 24) {
+                calculatorCursor++;
+            } else {
+                calculatorCursor = 0;
+            }
+
+            screenDirty = true;
+        }
+
+        if (upPressed || downPressed) {
+            int change = upPressed ? 1 : -1;
+
+            if (calculatorCursor == 0) {
+                calculatorNegative[0] = !calculatorNegative[0];
+            } else if (calculatorCursor >= 1 && calculatorCursor <= 11) {
+                int digitIndex = calculatorCursor - 1;
+
+                calculatorDigits[0][digitIndex] =
+                    (calculatorDigits[0][digitIndex] + 10 + change) % 10;
+            } else if (calculatorCursor == 12) {
+                calculatorOperator += change;
+
+                if (calculatorOperator < 0) {
+                    calculatorOperator = CALCULATOR_OPERATOR_COUNT - 1;
+                }
+
+                if (calculatorOperator >= CALCULATOR_OPERATOR_COUNT) {
+                    calculatorOperator = 0;
+                }
+            } else if (calculatorCursor == 13) {
+                calculatorNegative[1] = !calculatorNegative[1];
+            } else {
+                int digitIndex = calculatorCursor - 14;
+
+                calculatorDigits[1][digitIndex] =
+                    (calculatorDigits[1][digitIndex] + 10 + change) % 10;
+            }
+
+            calculatorHasResult = false;
+            calculatorMathError = false;
+            screenDirty = true;
+        }
+
+        if (okPressed) {
+            calculateExpression();
+            screenDirty = true;
+        }
+
+        return;
+    }
+
+    // SNAKE
+
+    if (inGame) {
+        if (gameOver) {
+            if (leftPressed) {
+                inGame = false;
+                changeMenuLocation(GAMES);
+                return;
+            }
+
+            if (okPressed) {
+                startSnake();
+            }
+
+            return;
+        }
+
+        if (paused) {
+            if (leftPressed) {
+                inGame = false;
+                changeMenuLocation(GAMES);
+                return;
+            }
+
+            if (okPressed) {
+                paused = false;
+                lastSnakeUpdate = millis();
+                screenDirty = true;
+            }
+
+            return;
+        }
+
+        if (okPressed) {
+            paused = true;
+            screenDirty = true;
+            return;
+        }
+
+        if (upPressed) {
+            changeDirection(0, -1);
+        } else if (downPressed) {
+            changeDirection(0, 1);
+        } else if (leftPressed) {
+            changeDirection(-1, 0);
+        } else if (rightPressed) {
+            changeDirection(1, 0);
+        }
+
+        if (millis() - lastSnakeUpdate >= getSnakeSpeed()) {
+            lastSnakeUpdate = millis();
+            updateSnake();
+        }
+
+        return;
+    }
+
+    // WIFI
+
+    if (wifiScannerOpen) {
+        if (wifiView == WIFI_CONNECTING) {
+            if (leftPressed) {
+                WiFi.disconnect();
+                wifiConnecting = false;
+                wifiView = WIFI_RESULT;
+                wifiResultMessage = "Cancelled";
+                screenDirty = true;
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_CONNECTED_INFO) {
+            if (WiFi.status() != WL_CONNECTED) {
+                wifiView = WIFI_SCAN_LIST;
+                screenDirty = true;
+                return;
+            }
+
+            if (upPressed || downPressed) {
+                wifiConnectedSelection =
+                    wifiConnectedSelection == 0 ? 1 : 0;
+
+                screenDirty = true;
+            }
+
+            if (leftPressed) {
+                wifiView = WIFI_SCAN_LIST;
+                screenDirty = true;
+                return;
+            }
+
+            if (okPressed) {
+                if (wifiConnectedSelection == 0) {
+                    WiFi.disconnect();
+                    wifiView = WIFI_SCAN_LIST;
+                    wifiSelected = 0;
+                    screenDirty = true;
+                } else {
+                    String currentSSID = WiFi.SSID();
+
+                    if (strcmp(
+                        wifiStorage.autoConnectSSID,
+                        currentSSID.c_str()
+                    ) == 0) {
+                        wifiStorage.autoConnectSSID[0] = '\0';
+                    } else {
+                        currentSSID.toCharArray(
+                            wifiStorage.autoConnectSSID,
+                            sizeof(wifiStorage.autoConnectSSID)
+                        );
+                    }
+
+                    saveWifiStorage();
+                    screenDirty = true;
+                }
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_CONFIRM_FORGET) {
+            if (upPressed || downPressed) {
+                wifiConfirmSelection =
+                    wifiConfirmSelection == 0 ? 1 : 0;
+
+                screenDirty = true;
+            }
+
+            if (leftPressed) {
+                wifiView = wifiForgetReturnView;
+                screenDirty = true;
+                return;
+            }
+
+            if (okPressed) {
+                if (wifiConfirmSelection == 0) {
+                    int forgetIndex = findSavedNetwork(wifiForgetSSID);
+
+                    if (forgetIndex >= 0) {
+                        if (strcmp(
+                            wifiStorage.autoConnectSSID,
+                            wifiForgetSSID.c_str()
+                        ) == 0) {
+                            wifiStorage.autoConnectSSID[0] = '\0';
+                        }
+
+                        forgetNetwork(forgetIndex);
+                        saveWifiStorage();
+                    }
+
+                    if (wifiForgetReturnView == WIFI_SAVED_LIST) {
+                        if (wifiSavedSelected >= wifiStorage.count &&
+                            wifiSavedSelected > 0) {
+                            wifiSavedSelected--;
+                        }
+
+                        if (wifiSavedScroll >= wifiStorage.count &&
+                            wifiSavedScroll > 0) {
+                            wifiSavedScroll--;
+                        }
+
+                        wifiView = WIFI_SAVED_LIST;
+                    } else {
+                        wifiDetailAction = 0;
+                        wifiView = WIFI_SCAN_LIST;
+                    }
+                } else {
+                    wifiView = wifiForgetReturnView;
+                }
+
+                screenDirty = true;
+                return;
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_RESULT) {
+            if (leftPressed || okPressed) {
+                wifiView = WIFI_SCAN_LIST;
+                screenDirty = true;
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_PASSWORD) {
+            if (upPressed) {
+                wifiPasswordChar++;
+
+                if (wifiPasswordChar > 95) {
+                    wifiPasswordChar = 0;
+                }
+
+                wifiPasswordError = false;
+                screenDirty = true;
+            }
+
+            if (downPressed) {
+                wifiPasswordChar--;
+
+                if (wifiPasswordChar < 0) {
+                    wifiPasswordChar = 95;
+                }
+
+                wifiPasswordError = false;
+                screenDirty = true;
+            }
+
+            if (rightPressed) {
+                if (wifiPasswordInput.length() > 0) {
+                    wifiPasswordInput.remove(
+                        wifiPasswordInput.length() - 1
+                    );
+                }
+
+                wifiPasswordError = false;
+                screenDirty = true;
+            }
+
+            if (leftPressed) {
+                wifiView = WIFI_DETAILS;
+                screenDirty = true;
+                return;
+            }
+
+            if (okPressed) {
+                if (wifiPasswordChar == 95) {
+                    if (wifiPasswordInput.length() < 8) {
+                        wifiPasswordError = true;
+                        screenDirty = true;
+                    } else {
+                        beginWifiConnection(
+                            wifiPendingSSID,
+                            wifiPasswordInput
+                        );
+                    }
+                } else if (wifiPasswordInput.length() < 63) {
+                    wifiPasswordInput += (char)(wifiPasswordChar + 32);
+                    wifiPasswordError = false;
+                    screenDirty = true;
+                }
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_DETAILS) {
+            int savedIndex = findSavedNetwork(
+                wifiNetworks[wifiSelectedNetwork]
+            );
+
+            bool connected = WiFi.status() == WL_CONNECTED &&
+                             WiFi.SSID() == wifiNetworks[wifiSelectedNetwork];
+
+            int actionCount = savedIndex >= 0 ? 2 : 1;
+
+            if (upPressed && wifiDetailAction > 0) {
+                wifiDetailAction--;
+                screenDirty = true;
+            }
+
+            if (downPressed && wifiDetailAction < actionCount - 1) {
+                wifiDetailAction++;
+                screenDirty = true;
+            }
+
+            if (leftPressed) {
+                wifiView = WIFI_SCAN_LIST;
+                screenDirty = true;
+                return;
+            }
+
+            if (okPressed) {
+                if (wifiDetailAction == 0) {
+                    if (connected) {
+                        WiFi.disconnect();
+                        wifiView = WIFI_SCAN_LIST;
+                        screenDirty = true;
+                    } else {
+                        connectSelectedNetwork();
+                    }
+                } else if (savedIndex >= 0) {
+                    startForgetConfirmation(
+                        wifiNetworks[wifiSelectedNetwork],
+                        WIFI_DETAILS
+                    );
+                }
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_SAVED_LIST) {
+            if (leftPressed) {
+                wifiView = WIFI_SCAN_LIST;
+                screenDirty = true;
+                return;
+            }
+
+            if (wifiStorage.count == 0) {
+                return;
+            }
+
+            if (upPressed && wifiSavedSelected > 0) {
+                wifiSavedSelected--;
+                screenDirty = true;
+            }
+
+            if (downPressed &&
+                wifiSavedSelected < wifiStorage.count - 1) {
+                wifiSavedSelected++;
+                screenDirty = true;
+            }
+
+            if (wifiSavedSelected < wifiSavedScroll) {
+                wifiSavedScroll = wifiSavedSelected;
+                screenDirty = true;
+            }
+
+            if (wifiSavedSelected >=
+                wifiSavedScroll + WIFI_VISIBLE_ITEMS) {
+                wifiSavedScroll =
+                    wifiSavedSelected - WIFI_VISIBLE_ITEMS + 1;
+
+                screenDirty = true;
+            }
+
+            if (okPressed) {
+                startForgetConfirmation(
+                    String(wifiStorage.networks[wifiSavedSelected].ssid),
+                    WIFI_SAVED_LIST
+                );
+            }
+
+            return;
+        }
+
+        if (wifiView == WIFI_SCAN_LIST) {
+            if (wifiScanning) {
+                if (leftPressed) {
+                    closeWifiScanner();
+                }
+
+                return;
+            }
+
+            int connectedIndex = WiFi.status() == WL_CONNECTED ? 2 : -1;
+            int networkStart = WiFi.status() == WL_CONNECTED ? 3 : 2;
+            int totalItems = networkStart + wifiNetworkCount;
+
+            if (upPressed && wifiSelected > 0) {
+                wifiSelected--;
+                screenDirty = true;
+            }
+
+            if (downPressed && wifiSelected < totalItems - 1) {
+                wifiSelected++;
+                screenDirty = true;
+            }
+
+            if (wifiSelected < wifiScroll) {
+                wifiScroll = wifiSelected;
+                screenDirty = true;
+            }
+
+            if (wifiSelected >= wifiScroll + WIFI_VISIBLE_ITEMS) {
+                wifiScroll = wifiSelected - WIFI_VISIBLE_ITEMS + 1;
+                screenDirty = true;
+            }
+
+            if (leftPressed) {
+                closeWifiScanner();
+                return;
+            }
+
+            if (okPressed) {
+                if (wifiSelected == 0) {
+                    startWifiScan();
+                } else if (wifiSelected == 1) {
+                    wifiView = WIFI_SAVED_LIST;
+                    wifiSavedSelected = 0;
+                    wifiSavedScroll = 0;
+                    screenDirty = true;
+                } else if (wifiSelected == connectedIndex) {
+                    wifiConnectedSelection = 0;
+                    wifiView = WIFI_CONNECTED_INFO;
+                    screenDirty = true;
+                } else {
+                    int networkIndex =
+                        wifiSelected - networkStart;
+
+                    if (networkIndex >= 0 &&
+                        networkIndex < wifiNetworkCount) {
+
+                        wifiSelectedNetwork = networkIndex;
+                        wifiDetailsScroll = 0;
+                        wifiDetailAction = 0;
+                        wifiView = WIFI_DETAILS;
+                        screenDirty = true;
+                    }
+                }
+            }
+
+            return;
+        }
+    }
+
+    // MAIN MENU
+
+    int itemCount = getMenuItemCount();
+
+    if (upPressed && selected > 0) {
+        selected--;
+        menuSelections[menuLocation] = selected;
+        screenDirty = true;
+    }
+
+    if (downPressed && selected < itemCount - 1) {
+        selected++;
+        menuSelections[menuLocation] = selected;
+        screenDirty = true;
+    }
+
+    if (leftPressed) {
+        goHome();
+        return;
+    }
+
+    if (okPressed && selected >= 0 && selected < itemCount) {
+        if (menuLocation == HOME) {
+            if (selected == 0) {
+                changeMenuLocation(GAMES);
+            } else if (selected == 1) {
+                changeMenuLocation(APPS);
+            } else if (selected == 2) {
+                changeMenuLocation(SETTINGS);
+            }
+        } else if (menuLocation == GAMES && selected == 0) {
+            inGame = true;
+            startSnake();
+        } else if (menuLocation == APPS && selected == 0) {
+            memset(calculatorDigits, 0, sizeof(calculatorDigits));
+
+            calculatorNegative[0] = false;
+            calculatorNegative[1] = false;
+
+            calculatorOperator = 0;
+            calculatorCursor = 0;
+            calculatorHasResult = false;
+            calculatorMathError = false;
+
+            inCalculator = true;
+            screenDirty = true;
+        } else if (menuLocation == APPS && selected == 1) {
+            inFileBrowser = true;
+            fileBrowserPath = "/user";
+            fileBrowserSelected = 0;
+            fileBrowserScroll = 0;
+            fileBrowserShowingFile = false;
+            screenDirty = true;
+        } else if (menuLocation == APPS && selected == 2) {
+            openFileUploader();
+        } else if (menuLocation == SETTINGS && selected == 0) {
+            wifiScannerOpen = true;
+            startWifiScan();
+        } else if (menuLocation == SETTINGS && selected == 1) {
+            inWebServerSettings = true;
+            webSettingsSelected = 0;
+            screenDirty = true;
+        }
+    }
+}
