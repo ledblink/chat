@@ -6,6 +6,9 @@
 #include <EEPROM.h>
 #include <LittleFS.h>
 #include <math.h>
+#include <time.h>
+
+#define BUZZER_PIN D8
 
 #define RT_BTN D3
 #define OK_BTN D4
@@ -57,12 +60,15 @@ const char* gameItems[] = {
 const char* appItems[] = {
     "Calculator",
     "File Browser",
-    "File Uploader"
+    "File Uploader",
+    "Audio Player",
+    "Clock"
 };
 
 const char* settingsItems[] = {
     "WiFi",
-    "Web Server"
+    "Web Server",
+    "System Info"
 };
 
 const int homeItemCount = sizeof(homeItems) / sizeof(homeItems[0]);
@@ -119,14 +125,41 @@ bool inGame = false;
 bool inCalculator = false;
 bool inFileBrowser = false;
 bool inFileUploader = false;
+bool inAudioPlayer = false;
+bool inClockApp = false;
+time_t lastClockDisplayedTime = 0;
 bool inWebServerSettings = false;
+bool inSystemInfo = false;
+bool inDebugWindow = false;
+bool systemInfoPressActive = false;
+bool systemInfoDebugOpened = false;
+unsigned long systemInfoPressStart = 0;
+int systemInfoScroll = 0;
+int debugSelected = 0;
+int debugScroll = 0;
+int audioSelected = 0;
+int audioScroll = 0;
+String audioCurrentName = "";
+File audioFile;
+bool audioPlaying = false;
+unsigned long audioNoteEnd = 0;
+int piezoCurrentFrequency = 0;
+bool piezoTestActive = false;
+uint8_t piezoTestStep = 0;
+unsigned long piezoTestNext = 0;
 
 bool screenDirty = true;
 
 bool webServerEnabled = false;
 bool webServerRoutesRegistered = false;
+bool fileUploaderEnabled = false;
+bool ntpConfigured = false;
+int lastDisplayedMinute = -1;
 
 bool fileBrowserShowingFile = false;
+bool fileBrowserDeleteConfirm = false;
+int fileBrowserDetailSelection = 0;
+int fileBrowserDeleteSelection = 1;
 String fileBrowserPath = "/user";
 String fileBrowserSelectedFile = "";
 size_t fileBrowserSelectedFileSize = 0;
@@ -449,6 +482,23 @@ void drawMenuTopBar() {
     display.setTextColor(SH110X_BLACK);
     display.setCursor(3, 2);
     display.print(getMenuTitle());
+
+    time_t now = time(nullptr);
+
+    if (now > 1700000000) {
+        struct tm timeInfo;
+        localtime_r(&now, &timeInfo);
+
+        char clockText[6];
+        snprintf(clockText, sizeof(clockText), "%02d:%02d",
+                 timeInfo.tm_hour, timeInfo.tm_min);
+
+        display.setCursor(96, 2);
+        display.print(clockText);
+    } else {
+        display.setCursor(96, 2);
+        display.print("--:--");
+    }
 }
 
 void drawMenu() {
@@ -470,9 +520,83 @@ void drawMenu() {
     display.display();
 }
 
-// --------------------------------------------------
-// DEFAULT WEB PAGE
-// --------------------------------------------------
+void drawSystemInfo() {
+    display.clearDisplay();
+    drawWifiTopBar("System Info");
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    String rows[] = {
+        String("Device: ") + DEVICE_NAME,
+        "Platform: ESP8266",
+        String("Firmware: ") + FIRMWARE_VERSION,
+        String("WiFi: ") + (WiFi.status() == WL_CONNECTED ? "Connected" : "Offline"),
+        String("Uptime: ") + String(millis() / 3600000UL) + "h " +
+            String((millis() / 60000UL) % 60) + "m",
+        String("IP: ") + (WiFi.status() == WL_CONNECTED ?
+            WiFi.localIP().toString() : String("Unavailable")),
+        "Hold OK 3s: Debug"
+    };
+
+    const int rowCount = sizeof(rows) / sizeof(rows[0]);
+    const int visibleRows = 3;
+    if (systemInfoScroll > rowCount - visibleRows) {
+        systemInfoScroll = rowCount - visibleRows;
+    }
+
+    for (int i = 0; i < visibleRows; i++) {
+        int index = systemInfoScroll + i;
+        if (index >= rowCount) break;
+        display.setCursor(3, 14 + i * 10);
+        display.print(rows[index]);
+    }
+
+    display.setCursor(3, 47);
+    display.print("UP/DN: Scroll");
+    display.setCursor(3, 56);
+    display.print("L:Back OK3s:Debug");
+    display.display();
+}
+
+void drawDebugWindow() {
+    display.clearDisplay();
+    drawWifiTopBar("Debug");
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    uint32_t freeHeap = ESP.getFreeHeap();
+    uint32_t maxBlock = ESP.getMaxFreeBlockSize();
+    uint8_t fragmentation = ESP.getHeapFragmentation();
+
+    String rows[] = {
+        String("Free Heap: ") + String(freeHeap) + " B",
+        String("Max block: ") + String(maxBlock) + " B",
+        String("Fragmentation: ") + String(fragmentation) + "%",
+        String("CPU: ") + String(ESP.getCpuFreqMHz()) + " MHz",
+        String("Flash: ") + String(ESP.getFlashChipRealSize() / 1024) + " KB",
+        "Piezo test"
+    };
+
+    const int rowCount = sizeof(rows) / sizeof(rows[0]);
+    const int visibleRows = 3;
+    if (debugScroll > rowCount - visibleRows) {
+        debugScroll = rowCount - visibleRows;
+    }
+
+    for (int i = 0; i < visibleRows; i++) {
+        int index = debugScroll + i;
+        if (index >= rowCount) break;
+        display.setCursor(3, 14 + i * 10);
+        display.print(debugSelected == index ? "> " : "  ");
+        display.print(rows[index]);
+    }
+
+    display.setCursor(3, 47);
+    display.print("UP/DN: Scroll");
+    display.setCursor(3, 56);
+    display.print("OK:Select L:Back");
+    display.display();
+}
 
 String getDefaultHTML() {
     String page;
@@ -733,19 +857,83 @@ void handleDefaultPage() {
 
 void handleCustomFile() {
     String uri = server.uri();
+    int queryPosition = uri.indexOf('?');
 
-    if (uri.indexOf("..") >= 0 ||
-        uri.indexOf('\\') >= 0 ||
-        uri.indexOf('\0') >= 0) {
-
-        server.send(400, "text/plain", "Invalid path");
-        return;
+    if (queryPosition >= 0) {
+        uri = uri.substring(0, queryPosition);
     }
 
-    String path = "/user" + uri;
+    String decodedUri;
+    decodedUri.reserve(uri.length());
 
-    if (path == "/user/") {
-        path = "/user/index.html";
+    for (unsigned int i = 0; i < uri.length(); i++) {
+        char c = uri[i];
+
+        if (c == '%' && i + 2 < uri.length()) {
+            char hex[3] = { uri[i + 1], uri[i + 2], '\0' };
+            char decoded = (char)strtol(hex, nullptr, 16);
+
+            if (decoded == '/' || decoded == '\\' || decoded == '\0' ||
+                decoded < 32 || decoded == 127) {
+                if (decoded == '/') {
+                    decodedUri += '/';
+                    i += 2;
+                    continue;
+                }
+
+                server.send(400, "text/plain", "Invalid path");
+                return;
+            }
+
+            decodedUri += decoded;
+            i += 2;
+        } else {
+            if (c == '\\' || c == '\0' || c < 32 || c == 127) {
+                server.send(400, "text/plain", "Invalid path");
+                return;
+            }
+
+            decodedUri += c;
+        }
+    }
+
+    while (decodedUri.startsWith("/")) {
+        decodedUri.remove(0, 1);
+    }
+
+    if (decodedUri.startsWith("user/web/")) {
+        decodedUri = decodedUri.substring(9);
+    } else if (decodedUri == "user/web") {
+        decodedUri = "";
+    }
+
+    String path = "/user/web";
+    int segmentStart = 0;
+
+    while (segmentStart <= decodedUri.length()) {
+        int slash = decodedUri.indexOf('/', segmentStart);
+        int segmentEnd = slash >= 0 ? slash : decodedUri.length();
+        String segment = decodedUri.substring(segmentStart, segmentEnd);
+
+        if (segment == "." || segment == "..") {
+            server.send(400, "text/plain", "Invalid path");
+            return;
+        }
+
+        if (segment.length() > 0) {
+            path += "/";
+            path += segment;
+        }
+
+        if (slash < 0) {
+            break;
+        }
+
+        segmentStart = slash + 1;
+    }
+
+    if (path == "/user/web") {
+        path += "/index.html";
     }
 
     if (LittleFS.exists(path)) {
@@ -781,8 +969,8 @@ void handleCustomFile() {
     message += F("<body style='font-family:Arial;background:#eee;padding:20px'>");
     message += F("<h1>404 - Not Found</h1>");
     message += F("<p>The requested file does not exist.</p>");
-    message += F("<p>Custom website files should be placed in the user directory.</p>");
-    message += F("<p>Default start file: <b>user/index.html</b></p>");
+    message += F("<p>Custom website files should be placed in the user/web directory.</p>");
+    message += F("<p>Default start file: <b>user/web/index.html</b></p>");
     message += F("</body></html>");
 
     server.send(404, "text/html; charset=utf-8", message);
@@ -825,7 +1013,8 @@ String getUploaderHTML() {
         "<body>"
         "<h1>SHITBOX File Uploader</h1>"
         "<p>Upload files to the device.</p>"
-        "<p><b>Destination:</b> /user/web/</p>"
+        "<p>Normal files go to <b>/user/web/</b>. Files ending in <b>.aff</b> go to <b>/user/audio/</b>.</p>"
+        "<p>AFF format: one <code>frequency,duration</code> pair per line.</p>"
         "<p>Files with the same name will be overwritten.</p>"
         "<form method='POST' action='/upload' enctype='multipart/form-data'>"
         "<fieldset>"
@@ -844,8 +1033,8 @@ String getUploaderHTML() {
 }
 
 void handleUploaderPage() {
-    if (!LittleFS.begin()) {
-        server.send(500, "text/plain", "LittleFS is unavailable");
+    if (!fileUploaderEnabled) {
+        server.send(403, "text/plain", "File Uploader is disabled");
         return;
     }
 
@@ -858,6 +1047,19 @@ void handleUploaderPage() {
 
 void handleUploadData() {
     HTTPUpload& upload = server.upload();
+
+    if (!fileUploaderEnabled) {
+        if (upload.status == UPLOAD_FILE_START) {
+            uploadFailed = true;
+            uploadErrorMessage = "File Uploader is disabled";
+        }
+
+        if (uploadFile) {
+            uploadFile.close();
+        }
+
+        return;
+    }
 
     if (upload.status == UPLOAD_FILE_START) {
         if (uploadCount == 0) {
@@ -890,7 +1092,12 @@ void handleUploadData() {
             return;
         }
 
-        String destination = "/user/web/" + filename;
+        String lowerFilename = filename;
+        lowerFilename.toLowerCase();
+
+        String destination = lowerFilename.endsWith(".aff")
+            ? "/user/audio/" + filename
+            : "/user/web/" + filename;
 
         if (uploadFile) {
             uploadFile.close();
@@ -932,6 +1139,14 @@ void handleUploadData() {
 void handleUploadComplete() {
     if (uploadFile) {
         uploadFile.close();
+    }
+
+    if (!fileUploaderEnabled) {
+        uploadCount = 0;
+        uploadFailed = false;
+        uploadErrorMessage = "";
+        server.send(403, "text/plain", "File Uploader is disabled");
+        return;
     }
 
     String page;
@@ -1079,6 +1294,18 @@ void ensureUserDirectories() {
         LittleFS.mkdir("/user/web");
     }
 
+    if (!LittleFS.exists("/user/audio")) {
+        LittleFS.mkdir("/user/audio");
+    }
+
+    if (!LittleFS.exists("/user/audio/.keep")) {
+        File audioKeep = LittleFS.open("/user/audio/.keep", "w");
+        if (audioKeep) {
+            audioKeep.println("SHITBOX AFF audio directory");
+            audioKeep.close();
+        }
+    }
+
     if (!LittleFS.exists("/user/web/.keep")) {
         File file = LittleFS.open("/user/web/.keep", "w");
 
@@ -1180,23 +1407,43 @@ int getFileBrowserCount() {
 }
 
 String getParentDirectory(String path) {
-    if (path == "/user") {
+    if (path.length() == 0 || path == "/" || path == "/user") {
         return "/user";
     }
 
     int slash = path.lastIndexOf('/');
 
-    if (slash <= 0) {
+    if (slash <= 5) {
         return "/user";
     }
 
-    String parent = path.substring(0, slash);
+    return path.substring(0, slash);
+}
 
-    if (parent.length() < 5) {
-        return "/user";
+String fitDisplayText(String value, uint8_t maxCharacters) {
+    if (value.length() <= maxCharacters) {
+        return value;
     }
 
-    return parent;
+    if (maxCharacters <= 3) {
+        return value.substring(0, maxCharacters);
+    }
+
+    return value.substring(0, maxCharacters - 3) + "...";
+}
+
+bool isDeletableUserFile(const String& path) {
+    if (path.startsWith("/user/web/")) {
+        return true;
+    }
+
+    if (path.startsWith("/user/audio/")) {
+        String lowerPath = path;
+        lowerPath.toLowerCase();
+        return lowerPath.endsWith(".aff");
+    }
+
+    return false;
 }
 
 void drawFileBrowser() {
@@ -1207,11 +1454,6 @@ void drawFileBrowser() {
     display.setTextSize(1);
 
     if (fileBrowserShowingFile) {
-        display.setCursor(2, 15);
-        display.print("File:");
-
-        display.setCursor(2, 27);
-
         String name = fileBrowserSelectedFile;
         int slash = name.lastIndexOf('/');
 
@@ -1219,18 +1461,34 @@ void drawFileBrowser() {
             name = name.substring(slash + 1);
         }
 
-        if (name.length() > 20) {
-            name = name.substring(0, 17) + "...";
-        }
+        name = fitDisplayText(name, 20);
 
+        display.setCursor(2, 15);
+        display.print("File:");
+
+        display.setCursor(2, 27);
         display.print(name);
 
         display.setCursor(2, 39);
         display.print("Size: ");
         display.print(formatBytes(fileBrowserSelectedFileSize));
 
-        display.setCursor(2, 55);
-        display.print("Left - Back");
+        if (fileBrowserDeleteConfirm) {
+            display.setCursor(2, 46);
+            display.print("Delete this file?");
+
+            display.setCursor(2, 56);
+            display.print(fileBrowserDeleteSelection == 0 ? "> Yes" : "  Yes");
+            display.setCursor(66, 56);
+            display.print(fileBrowserDeleteSelection == 1 ? "> No" : "  No");
+        } else {
+            bool canDelete = isDeletableUserFile(fileBrowserSelectedFile);
+
+            if (canDelete) {
+                display.setCursor(2, 54);
+                display.print("> Delete");
+            }
+        }
 
         display.display();
         return;
@@ -1272,9 +1530,7 @@ void drawFileBrowser() {
             name += "/";
         }
 
-        if (name.length() > 19) {
-            name = name.substring(0, 16) + "...";
-        }
+        name = fitDisplayText(name, 18);
 
         display.setCursor(3, 24 + i * 9);
 
@@ -1320,9 +1576,14 @@ void enterFileBrowserItem() {
         fileBrowserSelected = 0;
         fileBrowserScroll = 0;
     } else {
-        fileBrowserSelectedFile = fileBrowserPath + "/" + name;
+        fileBrowserSelectedFile = fileBrowserPath.endsWith("/")
+            ? fileBrowserPath + name
+            : fileBrowserPath + "/" + name;
         fileBrowserSelectedFileSize = size;
         fileBrowserShowingFile = true;
+        fileBrowserDeleteConfirm = false;
+        fileBrowserDetailSelection = 0;
+        fileBrowserDeleteSelection = 1;
     }
 
     screenDirty = true;
@@ -1339,34 +1600,25 @@ void drawFileUploader() {
     display.setTextColor(SH110X_WHITE);
     display.setTextSize(1);
 
-    if (WiFi.status() != WL_CONNECTED) {
-        display.setCursor(3, 20);
+    display.setCursor(3, 15);
+    display.print("Uploader: ");
+    display.print(fileUploaderEnabled ? "[ ON ]" : "[ OFF ]");
+
+    if (WiFi.status() == WL_CONNECTED) {
+        display.setCursor(3, 28);
+        display.print("IP:");
+        display.setCursor(21, 28);
+        display.print(WiFi.localIP().toString());
+
+        display.setCursor(3, 40);
+        display.print("Path: /upload");
+    } else {
+        display.setCursor(3, 31);
         display.print("WiFi not connected");
-
-        display.setCursor(3, 34);
-        display.print("Connect to WiFi");
-
-        display.setCursor(3, 54);
-        display.print("Left - Back");
-
-        display.display();
-        return;
     }
 
-    display.setCursor(3, 15);
-    display.print("Uploader address:");
-
-    String ip = WiFi.localIP().toString();
-
-    display.setCursor(3, 27);
-    display.print("http://");
-    display.print(ip);
-
-    display.setCursor(3, 39);
-    display.print("/upload");
-
-    display.setCursor(3, 54);
-    display.print("Left - Back");
+    display.setCursor(3, 55);
+    display.print("OK: Toggle");
 
     display.display();
 }
@@ -1374,7 +1626,7 @@ void drawFileUploader() {
 void openFileUploader() {
     inFileUploader = true;
 
-    if (WiFi.status() == WL_CONNECTED) {
+    if (fileUploaderEnabled && WiFi.status() == WL_CONNECTED) {
         startWebServer();
     }
 
@@ -1382,6 +1634,193 @@ void openFileUploader() {
 }
 
 // --------------------------------------------------
+// AUDIO PLAYER
+
+bool isAffFile(const String& name) {
+    String lower = name;
+    lower.toLowerCase();
+    return lower.endsWith(".aff");
+}
+
+int getAudioFileCount() {
+    Dir dir = LittleFS.openDir("/user/audio");
+    int count = 0;
+    while (dir.next()) {
+        String name = dir.fileName();
+        if (!name.startsWith(".") && isAffFile(name)) count++;
+    }
+    return count;
+}
+
+String getAudioFileName(int index) {
+    Dir dir = LittleFS.openDir("/user/audio");
+    int current = 0;
+    while (dir.next()) {
+        String name = dir.fileName();
+        if (name.startsWith(".") || !isAffFile(name)) continue;
+        if (current == index) return name;
+        current++;
+    }
+    return "";
+}
+
+void setPiezoFrequency(int frequency) {
+    noTone(BUZZER_PIN);
+    piezoCurrentFrequency = frequency;
+
+    if (frequency > 0) {
+        tone(BUZZER_PIN, (unsigned int)frequency);
+    }
+}
+
+void stopAudioPlayback() {
+    if (audioFile) audioFile.close();
+    setPiezoFrequency(0);
+    audioPlaying = false;
+    audioNoteEnd = 0;
+    audioCurrentName = "";
+    screenDirty = true;
+}
+
+bool playNextAffNote() {
+    while (audioFile && audioFile.available()) {
+        String line = audioFile.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0 || line.startsWith("#")) continue;
+
+        int comma = line.indexOf(',');
+        if (comma < 0) continue;
+
+        long frequency = line.substring(0, comma).toInt();
+        long duration = line.substring(comma + 1).toInt();
+
+        if (frequency < 0 || frequency > 5000 ||
+            duration < 1 || duration > 60000) continue;
+
+        setPiezoFrequency((int)frequency);
+
+        audioNoteEnd = millis() + (unsigned long)duration;
+        return true;
+    }
+
+    stopAudioPlayback();
+    return false;
+}
+
+void startAudioPlayback(const String& filename) {
+    stopAudioPlayback();
+    audioFile = LittleFS.open("/user/audio/" + filename, "r");
+    if (!audioFile) {
+        audioCurrentName = "Open failed";
+        screenDirty = true;
+        return;
+    }
+
+    audioCurrentName = filename;
+    audioPlaying = true;
+    playNextAffNote();
+    screenDirty = true;
+}
+
+void updateAudioPlayer() {
+    if (audioPlaying && audioNoteEnd != 0 &&
+        (long)(millis() - audioNoteEnd) >= 0) {
+        setPiezoFrequency(0);
+        audioNoteEnd = 0;
+        playNextAffNote();
+        screenDirty = true;
+    }
+
+    if (piezoTestActive && millis() >= piezoTestNext) {
+        if (piezoTestStep == 0) {
+            setPiezoFrequency(1000);
+            piezoTestStep = 1;
+            piezoTestNext = millis() + 140;
+        } else if (piezoTestStep == 1) {
+            setPiezoFrequency(1500);
+            piezoTestStep = 2;
+            piezoTestNext = millis() + 140;
+        } else {
+            setPiezoFrequency(0);
+            piezoTestActive = false;
+            piezoTestStep = 0;
+            screenDirty = true;
+        }
+    }
+}
+
+void drawAudioPlayer() {
+    display.clearDisplay();
+    drawWifiTopBar("Audio Player");
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    int count = getAudioFileCount();
+    if (count == 0) {
+        display.setCursor(3, 22);
+        display.print("No .aff files");
+        display.setCursor(3, 34);
+        display.print("Upload to user/audio/");
+    } else {
+        for (int i = 0; i < 4; i++) {
+            int index = audioScroll + i;
+            if (index >= count) break;
+            String name = getAudioFileName(index);
+            name = fitDisplayText(name, 18);
+            display.setCursor(3, 16 + i * 10);
+            display.print(index == audioSelected ? "> " : "  ");
+            display.print(name);
+        }
+    }
+
+    display.setCursor(3, 55);
+    display.print("OK: Play  Left: Exit");
+    display.display();
+}
+
+void openAudioPlayer() {
+    inAudioPlayer = true;
+    audioSelected = 0;
+    audioScroll = 0;
+    screenDirty = true;
+}
+
+void drawClockApp() {
+    display.clearDisplay();
+    drawWifiTopBar("Clock");
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    time_t now = time(nullptr);
+
+    if (now <= 1700000000) {
+        drawCenteredText("--:--:--", 25, 2);
+        drawCenteredText("Waiting for NTP", 48, 1);
+    } else {
+        struct tm timeInfo;
+        localtime_r(&now, &timeInfo);
+
+        char clockText[9];
+        snprintf(clockText, sizeof(clockText), "%02d:%02d:%02d",
+                 timeInfo.tm_hour, timeInfo.tm_min, timeInfo.tm_sec);
+        drawCenteredText(clockText, 21, 2);
+
+        char dateText[11];
+        snprintf(dateText, sizeof(dateText), "%02d.%02d.%04d",
+                 timeInfo.tm_mday, timeInfo.tm_mon + 1,
+                 timeInfo.tm_year + 1900);
+        drawCenteredText(dateText, 43, 1);
+
+        const char* weekdays[] = {
+            "Niedziela", "Poniedzialek", "Wtorek", "Sroda",
+            "Czwartek", "Piatek", "Sobota"
+        };
+        drawCenteredText(weekdays[timeInfo.tm_wday], 54, 1);
+    }
+
+    display.display();
+}
+
 // CALCULATOR
 // --------------------------------------------------
 
@@ -2385,6 +2824,9 @@ void setup() {
         pinMode(buttons[i], INPUT_PULLUP);
     }
 
+    pinMode(BUZZER_PIN, OUTPUT);
+    digitalWrite(BUZZER_PIN, LOW);
+
     Wire.begin(D2, D1);
 
     if (!display.begin(0x3C, true)) {
@@ -2428,6 +2870,41 @@ void loop() {
 
     updateWifiScan();
     updateWifiConnection();
+    updateAudioPlayer();
+
+    if (WiFi.status() == WL_CONNECTED && !ntpConfigured) {
+        configTime("CET-1CEST,M3.5.0,M10.5.0/3",
+                   "pool.ntp.org",
+                   "time.google.com");
+        ntpConfigured = true;
+    }
+
+    if (menuLocation == HOME ||
+        menuLocation == GAMES ||
+        menuLocation == APPS ||
+        menuLocation == SETTINGS) {
+        time_t now = time(nullptr);
+
+        if (now > 1700000000) {
+            struct tm timeInfo;
+            localtime_r(&now, &timeInfo);
+
+            if (timeInfo.tm_min != lastDisplayedMinute) {
+                lastDisplayedMinute = timeInfo.tm_min;
+
+                if (!inGame && !inCalculator && !inFileBrowser &&
+                    !inFileUploader && !inAudioPlayer && !inClockApp &&
+                    !inWebServerSettings && !wifiScannerOpen) {
+                    screenDirty = true;
+                }
+            }
+        }
+
+        if (inClockApp && now != lastClockDisplayedTime) {
+            lastClockDisplayedTime = now;
+            screenDirty = true;
+        }
+    }
 
     if (webServerEnabled) {
         server.handleClient();
@@ -2442,8 +2919,16 @@ void loop() {
             drawFileBrowser();
         } else if (inFileUploader) {
             drawFileUploader();
+        } else if (inAudioPlayer) {
+            drawAudioPlayer();
+        } else if (inClockApp) {
+            drawClockApp();
         } else if (inWebServerSettings) {
             drawWebServerSettings();
+        } else if (inDebugWindow) {
+            drawDebugWindow();
+        } else if (inSystemInfo) {
+            drawSystemInfo();
         } else if (wifiScannerOpen) {
             switch (wifiView) {
                 case WIFI_SCAN_LIST:
@@ -2491,6 +2976,82 @@ void loop() {
     bool leftPressed = buttonTriggered(3);
     bool rightPressed = buttonTriggered(4);
 
+    if (!inSystemInfo && !inDebugWindow &&
+        menuLocation == SETTINGS &&
+        selected == settingsItemCount - 1) {
+
+        if (okPressed) {
+            systemInfoPressActive = true;
+            systemInfoDebugOpened = false;
+            systemInfoPressStart = millis();
+        }
+
+        if (systemInfoPressActive &&
+            buttonState[0] == LOW &&
+            !systemInfoDebugOpened &&
+            millis() - systemInfoPressStart >= 3000) {
+
+            systemInfoDebugOpened = true;
+            systemInfoPressActive = false;
+            inDebugWindow = true;
+            screenDirty = true;
+        }
+
+        if (systemInfoPressActive && buttonState[0] == HIGH) {
+            unsigned long pressDuration = millis() - systemInfoPressStart;
+            systemInfoPressActive = false;
+
+            if (!systemInfoDebugOpened && pressDuration < 3000) {
+                inSystemInfo = true;
+                screenDirty = true;
+            }
+        }
+    }
+
+    if (inDebugWindow) {
+        const int debugCount = 6;
+        if (upPressed && debugSelected > 0) {
+            debugSelected--;
+            if (debugSelected < debugScroll) debugScroll = debugSelected;
+            screenDirty = true;
+        }
+        if (downPressed && debugSelected < debugCount - 1) {
+            debugSelected++;
+            if (debugSelected >= debugScroll + 3) debugScroll = debugSelected - 2;
+            screenDirty = true;
+        }
+        if (okPressed && debugSelected == 5 && !piezoTestActive) {
+            piezoTestActive = true;
+            piezoTestStep = 0;
+            piezoTestNext = millis();
+            screenDirty = true;
+        }
+        if (leftPressed) {
+            inDebugWindow = false;
+            inSystemInfo = true;
+            screenDirty = true;
+        }
+        return;
+    }
+
+    if (inSystemInfo) {
+        const int infoCount = 7;
+        if (upPressed && systemInfoScroll > 0) {
+            systemInfoScroll--;
+            screenDirty = true;
+        }
+        if (downPressed && systemInfoScroll < infoCount - 3) {
+            systemInfoScroll++;
+            screenDirty = true;
+        }
+        if (leftPressed || okPressed) {
+            inSystemInfo = false;
+            changeMenuLocation(SETTINGS);
+            return;
+        }
+        return;
+    }
+
     // WEB SERVER SETTINGS
 
     if (inWebServerSettings) {
@@ -2531,12 +3092,64 @@ void loop() {
         return;
     }
 
+    // AUDIO PLAYER
+
+    if (inAudioPlayer) {
+        int count = getAudioFileCount();
+        if (leftPressed) {
+            stopAudioPlayback();
+            inAudioPlayer = false;
+            changeMenuLocation(APPS);
+            return;
+        }
+        if (upPressed && audioSelected > 0) {
+            audioSelected--;
+            if (audioSelected < audioScroll) audioScroll = audioSelected;
+            screenDirty = true;
+        }
+        if (downPressed && audioSelected < count - 1) {
+            audioSelected++;
+            if (audioSelected >= audioScroll + 4) audioScroll = audioSelected - 3;
+            screenDirty = true;
+        }
+        if (okPressed && count > 0) {
+            String filename = getAudioFileName(audioSelected);
+            if (audioPlaying && audioCurrentName == filename) stopAudioPlayback();
+            else startAudioPlayback(filename);
+            screenDirty = true;
+        }
+        return;
+    }
+
+    // CLOCK
+
+    if (inClockApp) {
+        if (leftPressed) {
+            inClockApp = false;
+            changeMenuLocation(APPS);
+            return;
+        }
+
+        return;
+    }
+
     // FILE UPLOADER
 
     if (inFileUploader) {
-        if (leftPressed || okPressed) {
+        if (leftPressed) {
             inFileUploader = false;
             changeMenuLocation(APPS);
+            return;
+        }
+
+        if (okPressed) {
+            fileUploaderEnabled = !fileUploaderEnabled;
+
+            if (fileUploaderEnabled && WiFi.status() == WL_CONNECTED) {
+                startWebServer();
+            }
+
+            screenDirty = true;
         }
 
         return;
@@ -2546,8 +3159,48 @@ void loop() {
 
     if (inFileBrowser) {
         if (fileBrowserShowingFile) {
-            if (leftPressed || okPressed) {
+            bool canDelete = isDeletableUserFile(fileBrowserSelectedFile);
+
+            if (fileBrowserDeleteConfirm) {
+                if (leftPressed) {
+                    fileBrowserDeleteConfirm = false;
+                    screenDirty = true;
+                    return;
+                }
+
+                if (upPressed || downPressed) {
+                    fileBrowserDeleteSelection = 1 - fileBrowserDeleteSelection;
+                    screenDirty = true;
+                }
+
+                if (okPressed) {
+                    if (fileBrowserDeleteSelection == 0 &&
+                        canDelete &&
+                        !LittleFS.exists(fileBrowserSelectedFile)) {
+                        fileBrowserShowingFile = false;
+                    } else if (fileBrowserDeleteSelection == 0 && canDelete) {
+                        if (LittleFS.remove(fileBrowserSelectedFile)) {
+                            fileBrowserShowingFile = false;
+                        }
+                    } else {
+                        fileBrowserDeleteConfirm = false;
+                    }
+
+                    screenDirty = true;
+                }
+
+                return;
+            }
+
+            if (leftPressed) {
                 fileBrowserShowingFile = false;
+                screenDirty = true;
+                return;
+            }
+
+            if (okPressed && canDelete) {
+                fileBrowserDeleteConfirm = true;
+                fileBrowserDeleteSelection = 1;
                 screenDirty = true;
             }
 
@@ -3097,7 +3750,8 @@ void loop() {
         return;
     }
 
-    if (okPressed && selected >= 0 && selected < itemCount) {
+    if (okPressed && selected >= 0 && selected < itemCount &&
+        !(menuLocation == SETTINGS && selected == settingsItemCount - 1)) {
         if (menuLocation == HOME) {
             if (selected == 0) {
                 changeMenuLocation(GAMES);
@@ -3128,9 +3782,18 @@ void loop() {
             fileBrowserSelected = 0;
             fileBrowserScroll = 0;
             fileBrowserShowingFile = false;
+            fileBrowserDeleteConfirm = false;
+            fileBrowserDetailSelection = 0;
+            fileBrowserDeleteSelection = 1;
             screenDirty = true;
         } else if (menuLocation == APPS && selected == 2) {
             openFileUploader();
+        } else if (menuLocation == APPS && selected == 3) {
+            openAudioPlayer();
+        } else if (menuLocation == APPS && selected == 4) {
+            inClockApp = true;
+            lastClockDisplayedTime = 0;
+            screenDirty = true;
         } else if (menuLocation == SETTINGS && selected == 0) {
             wifiScannerOpen = true;
             startWifiScan();
