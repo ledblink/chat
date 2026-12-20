@@ -62,12 +62,14 @@ const char* appItems[] = {
     "File Browser",
     "File Uploader",
     "Audio Player",
-    "Clock"
+    "Clock",
+    "Serial Port"
 };
 
 const char* settingsItems[] = {
     "WiFi",
     "Web Server",
+    "Serial Port",
     "System Info"
 };
 
@@ -120,6 +122,7 @@ WebMode webMode = WEB_DEFAULT;
 
 int selected = 0;
 int menuSelections[4] = {0, 0, 0, 0};
+int menuScroll[4] = {0, 0, 0, 0};
 
 bool inGame = false;
 bool inCalculator = false;
@@ -127,6 +130,17 @@ bool inFileBrowser = false;
 bool inFileUploader = false;
 bool inAudioPlayer = false;
 bool inClockApp = false;
+bool inSerialPortApp = false;
+bool serialPortEnabled = false;
+bool serialPortStarted = false;
+uint32_t serialRxBytes = 0;
+uint32_t serialTxBytes = 0;
+uint32_t serialRxLines = 0;
+uint32_t serialErrors = 0;
+unsigned long serialLastActivity = 0;
+String serialLineBuffer = "";
+String serialDisplayLines[5];
+int serialDisplayLineCount = 0;
 time_t lastClockDisplayedTime = 0;
 bool inWebServerSettings = false;
 bool inSystemInfo = false;
@@ -147,6 +161,12 @@ int piezoCurrentFrequency = 0;
 bool piezoTestActive = false;
 uint8_t piezoTestStep = 0;
 unsigned long piezoTestNext = 0;
+uint32_t debugLastLoopMicros = 0;
+uint32_t debugMaxLoopGapMicros = 0;
+unsigned long debugLastClockSampleMillis = 0;
+unsigned long debugLastRefresh = 0;
+time_t debugLastClockSampleEpoch = 0;
+int debugClockRatePercent = 100;
 
 bool screenDirty = true;
 
@@ -253,6 +273,147 @@ uint16_t score = 0;
 // --------------------------------------------------
 // GENERAL
 // --------------------------------------------------
+
+void saveSerialPortSetting() {
+    File file = LittleFS.open("/serial.cfg", "w");
+
+    if (!file) {
+        serialErrors++;
+        return;
+    }
+
+    file.println(serialPortEnabled ? "1" : "0");
+    file.close();
+}
+
+void loadSerialPortSetting() {
+    if (!LittleFS.exists("/serial.cfg")) {
+        serialPortEnabled = false;
+        return;
+    }
+
+    File file = LittleFS.open("/serial.cfg", "r");
+
+    if (!file) {
+        serialErrors++;
+        serialPortEnabled = false;
+        return;
+    }
+
+    serialPortEnabled = file.readStringUntil('\n').toInt() == 1;
+    file.close();
+}
+
+void startSerialPort() {
+    if (!serialPortEnabled || serialPortStarted) {
+        return;
+    }
+
+    Serial.begin(115200);
+    Serial.setDebugOutput(false);
+
+    serialPortStarted = true;
+    serialLastActivity = millis();
+}
+
+void stopSerialPort() {
+    if (!serialPortStarted) {
+        return;
+    }
+
+    Serial.flush();
+    Serial.end();
+
+    serialPortStarted = false;
+}
+
+void setSerialPortEnabled(bool enabled) {
+    if (serialPortEnabled == enabled) {
+        return;
+    }
+
+    serialPortEnabled = enabled;
+
+    if (enabled) {
+        startSerialPort();
+    } else {
+        stopSerialPort();
+    }
+
+    saveSerialPortSetting();
+    screenDirty = true;
+}
+
+void appendSerialDisplayLine(const String& line) {
+    for (int i = 0; i < 4; i++) {
+        serialDisplayLines[i] = serialDisplayLines[i + 1];
+    }
+
+    serialDisplayLines[4] = line;
+
+    if (serialDisplayLineCount < 5) {
+        serialDisplayLineCount++;
+    }
+}
+
+void updateSerialPort() {
+    if (!serialPortEnabled || !serialPortStarted) {
+        return;
+    }
+
+    while (Serial.available() > 0) {
+        char c = (char)Serial.read();
+
+        serialRxBytes++;
+        serialLastActivity = millis();
+
+        if (c == '\r') {
+            continue;
+        }
+
+        if (c == '\n') {
+            appendSerialDisplayLine(serialLineBuffer);
+
+            serialLineBuffer = "";
+            serialRxLines++;
+
+            if (inSerialPortApp) {
+                screenDirty = true;
+            }
+
+            continue;
+        }
+
+        if (c == '\b' || c == 127) {
+            if (serialLineBuffer.length() > 0) {
+                serialLineBuffer.remove(serialLineBuffer.length() - 1);
+            }
+
+            continue;
+        }
+
+        if ((uint8_t)c >= 32 && (uint8_t)c <= 126) {
+            if (serialLineBuffer.length() < 80) {
+                serialLineBuffer += c;
+            } else {
+                serialErrors++;
+            }
+        }
+    }
+}
+
+void sendSerialPing() {
+    if (!serialPortEnabled || !serialPortStarted) {
+        return;
+    }
+
+    const char* message = "SHITBOX PING\r\n";
+
+    Serial.print(message);
+
+    serialTxBytes += strlen(message);
+    serialLastActivity = millis();
+}
 
 String htmlEscape(String input) {
     input.replace("&", "&amp;");
@@ -507,15 +668,36 @@ void drawMenu() {
 
     int itemCount = getMenuItemCount();
 
-    for (int i = 0; i < itemCount; i++) {
-        int y = 14 + i * 10;
+    const int visibleItems = 5;
 
-        display.setTextColor(SH110X_WHITE);
-        display.setCursor(4, y + 1);
+	if (selected < menuScroll[menuLocation]) {
+		menuScroll[menuLocation] = selected;
+	}
 
-        display.print(i == selected ? "> " : "  ");
-        display.print(getMenuItem(i));
-    }
+	if (selected >= menuScroll[menuLocation] + visibleItems) {
+		menuScroll[menuLocation] = selected - visibleItems + 1;
+	}
+
+	for (int i = 0; i < visibleItems; i++) {
+		int index = menuScroll[menuLocation] + i;
+
+		if (index >= itemCount) {
+			break;
+		}
+
+		int y = 14 + i * 10;
+
+		display.setTextColor(SH110X_WHITE);
+		display.setCursor(4, y + 1);
+
+		display.print(index == selected ? "> " : " ");
+		display.print(getMenuItem(index));
+
+		if (menuLocation == SETTINGS && index == 2) {
+			display.setCursor(100, y + 1);
+			display.print(serialPortEnabled ? "ON" : "OFF");
+		}
+	}
 
     display.display();
 }
@@ -568,13 +750,34 @@ void drawDebugWindow() {
     uint32_t maxBlock = ESP.getMaxFreeBlockSize();
     uint8_t fragmentation = ESP.getHeapFragmentation();
 
+    const char* wifiStatusText = "Unknown";
+    switch (WiFi.status()) {
+        case WL_IDLE_STATUS: wifiStatusText = "Idle"; break;
+        case WL_NO_SSID_AVAIL: wifiStatusText = "No SSID"; break;
+        case WL_SCAN_COMPLETED: wifiStatusText = "Scan done"; break;
+        case WL_CONNECTED: wifiStatusText = "Connected"; break;
+        case WL_CONNECT_FAILED: wifiStatusText = "Failed"; break;
+        case WL_CONNECTION_LOST: wifiStatusText = "Lost"; break;
+        case WL_DISCONNECTED: wifiStatusText = "Disconnected"; break;
+    }
+
     String rows[] = {
         String("Free Heap: ") + String(freeHeap) + " B",
         String("Max block: ") + String(maxBlock) + " B",
         String("Fragmentation: ") + String(fragmentation) + "%",
         String("CPU: ") + String(ESP.getCpuFreqMHz()) + " MHz",
+        String("WiFi: ") + wifiStatusText,
+        String("Auto Conn: ") + (wifiStorage.autoConnectSSID[0] ? "ON" : "OFF"),
+        String("Connecting: ") + (wifiConnecting ? "YES" : "NO"),
+        String("Loop max: ") + String(debugMaxLoopGapMicros / 1000) + " ms",
+        String("Clock rate: ") + String(debugClockRatePercent) + "%",
         String("Flash: ") + String(ESP.getFlashChipRealSize() / 1024) + " KB",
-        "Piezo test"
+        "Piezo test",
+		String("UART: ") + (serialPortEnabled ? "ON" : "OFF"),
+		String("UART RX: ") + String(serialRxBytes),
+		String("UART TX: ") + String(serialTxBytes),
+		String("UART lines: ") + String(serialRxLines),
+		String("UART errors: ") + String(serialErrors)
     };
 
     const int rowCount = sizeof(rows) / sizeof(rows[0]);
@@ -595,6 +798,54 @@ void drawDebugWindow() {
     display.print("UP/DN: Scroll");
     display.setCursor(3, 56);
     display.print("OK:Select L:Back");
+    display.display();
+}
+
+void drawSerialPortApp() {
+    display.clearDisplay();
+    drawWifiTopBar("Serial Port");
+
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+
+    if (!serialPortEnabled || !serialPortStarted) {
+        display.setCursor(3, 20);
+        display.print("UART0 disabled");
+
+        display.setCursor(3, 34);
+        display.print("Enable in Settings");
+
+        display.setCursor(3, 55);
+        display.print("LEFT: Back");
+
+        display.display();
+        return;
+    }
+
+    display.setCursor(3, 13);
+    display.print("UART0 115200 8N1");
+
+    for (int i = 0; i < 4; i++) {
+        int index = 5 - 4 + i;
+
+        if (index >= serialDisplayLineCount) {
+            continue;
+        }
+
+        display.setCursor(2, 23 + i * 8);
+
+        String line = serialDisplayLines[index];
+
+        if (line.length() > 21) {
+            line = line.substring(line.length() - 21);
+        }
+
+        display.print(line);
+    }
+
+    display.setCursor(2, 57);
+    display.print("OK: Send PING");
+
     display.display();
 }
 
@@ -2852,7 +3103,15 @@ void setup() {
 
     ensureUserDirectories();
 
-    WiFi.persistent(false);
+	loadSerialPortSetting();
+
+	if (serialPortEnabled) {
+		startSerialPort();
+	}
+
+	WiFi.persistent(false);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
+    WiFi.setAutoReconnect(true);
     startSavedAutoConnect();
 
     drawWelcome();
@@ -2868,9 +3127,42 @@ void loop() {
         return;
     }
 
+    uint32_t loopNowMicros = micros();
+    if (debugLastLoopMicros != 0) {
+        uint32_t loopGap = loopNowMicros - debugLastLoopMicros;
+        if (loopGap > debugMaxLoopGapMicros) {
+            debugMaxLoopGapMicros = loopGap;
+        }
+    }
+    debugLastLoopMicros = loopNowMicros;
+
+    time_t debugNowEpoch = time(nullptr);
+    unsigned long debugNowMillis = millis();
+    if (debugNowEpoch > 1700000000) {
+        if (debugLastClockSampleEpoch > 0 &&
+            debugNowEpoch - debugLastClockSampleEpoch >= 10) {
+            unsigned long elapsedMillis = debugNowMillis - debugLastClockSampleMillis;
+            unsigned long elapsedSeconds = (unsigned long)(debugNowEpoch - debugLastClockSampleEpoch);
+            if (elapsedSeconds > 0) {
+                debugClockRatePercent = (int)((elapsedMillis * 100UL) / (elapsedSeconds * 1000UL));
+            }
+        }
+        if (debugLastClockSampleEpoch == 0 ||
+            debugNowEpoch - debugLastClockSampleEpoch >= 10) {
+            debugLastClockSampleEpoch = debugNowEpoch;
+            debugLastClockSampleMillis = debugNowMillis;
+        }
+    }
+
     updateWifiScan();
-    updateWifiConnection();
-    updateAudioPlayer();
+	updateWifiConnection();
+	updateAudioPlayer();
+	updateSerialPort();
+
+    if (inDebugWindow && millis() - debugLastRefresh >= 500) {
+        debugLastRefresh = millis();
+        screenDirty = true;
+    }
 
     if (WiFi.status() == WL_CONNECTED && !ntpConfigured) {
         configTime("CET-1CEST,M3.5.0,M10.5.0/3",
@@ -2922,8 +3214,10 @@ void loop() {
         } else if (inAudioPlayer) {
             drawAudioPlayer();
         } else if (inClockApp) {
-            drawClockApp();
-        } else if (inWebServerSettings) {
+			drawClockApp();
+		} else if (inSerialPortApp) {
+			drawSerialPortApp();
+		} else if (inWebServerSettings) {
             drawWebServerSettings();
         } else if (inDebugWindow) {
             drawDebugWindow();
@@ -2994,6 +3288,7 @@ void loop() {
             systemInfoDebugOpened = true;
             systemInfoPressActive = false;
             inDebugWindow = true;
+            debugLastRefresh = millis();
             screenDirty = true;
         }
 
@@ -3009,7 +3304,7 @@ void loop() {
     }
 
     if (inDebugWindow) {
-        const int debugCount = 6;
+        const int debugCount = 16;
         if (upPressed && debugSelected > 0) {
             debugSelected--;
             if (debugSelected < debugScroll) debugScroll = debugSelected;
@@ -3020,7 +3315,7 @@ void loop() {
             if (debugSelected >= debugScroll + 3) debugScroll = debugSelected - 2;
             screenDirty = true;
         }
-        if (okPressed && debugSelected == 5 && !piezoTestActive) {
+        if (okPressed && debugSelected == 10 && !piezoTestActive) {
             piezoTestActive = true;
             piezoTestStep = 0;
             piezoTestNext = millis();
@@ -3051,6 +3346,21 @@ void loop() {
         }
         return;
     }
+	
+	if (inSerialPortApp) {
+		if (leftPressed) {
+			inSerialPortApp = false;
+			changeMenuLocation(APPS);
+			return;
+		}
+
+		if (okPressed) {
+			sendSerialPing();
+			screenDirty = true;
+		}
+
+		return;
+	}
 
     // WEB SERVER SETTINGS
 
@@ -3801,6 +4111,12 @@ void loop() {
             inWebServerSettings = true;
             webSettingsSelected = 0;
             screenDirty = true;
-        }
+		} else if (menuLocation == SETTINGS && selected == 2) {
+			setSerialPortEnabled(!serialPortEnabled);
+			screenDirty = true;
+        } else if (menuLocation == APPS && selected == 5) {
+			inSerialPortApp = true;
+			screenDirty = true;
+		}
     }
 }
