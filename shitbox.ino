@@ -7,6 +7,9 @@
 #include <LittleFS.h>
 #include <math.h>
 #include <time.h>
+#include <memory>
+#include <new>
+#include "minics.h"
 
 #define BUZZER_PIN D8
 
@@ -44,12 +47,22 @@
 
 #define FILE_BROWSER_VISIBLE_ITEMS 4
 
-Adafruit_SH1106G display(128, 64, &Wire, -1);
+bool uiLocked = false;      // "ui lock"; celowo nigdzie nie zapisywane
+
+// Blokada siedzi w samym wyswietlaczu, wiec zaden ekran jej nie zamaluje.
+class LockableDisplay : public Adafruit_SH1106G {
+public:
+    using Adafruit_SH1106G::Adafruit_SH1106G;
+    void display() { if (!uiLocked) Adafruit_SH1106G::display(); }
+};
+
+LockableDisplay display(128, 64, &Wire, -1);
 ESP8266WebServer server(80);
 
 const char* homeItems[] = {
     "Games",
     "Apps",
+    "Executables",
     "Settings"
 };
 
@@ -67,8 +80,10 @@ const char* appItems[] = {
 
 const char* settingsItems[] = {
     "WiFi",
+    "Hotspot",
     "Web Server",
     "Serial Port",
+    "Remote",
     "System Info"
 };
 
@@ -113,6 +128,16 @@ struct WifiStorage {
     char apSSID[33];
     char apPassword[64];
     uint8_t apAutoStart;
+};
+
+// Musi byc przed pierwsza funkcja: Arduino wstawia tam prototypy uzywajace tego typu.
+struct SerialCLIArgs {
+    String positional[12];
+    String names[16];
+    String values[16];
+    bool hasValue[16];
+    int positionalCount = 0;
+    int optionCount = 0;
 };
 
 WifiStorage wifiStorage;
@@ -278,6 +303,174 @@ int8_t directionY = 0;
 uint16_t score = 0;
 
 // --------------------------------------------------
+// TERMINAL / SCRIPT STATE
+// --------------------------------------------------
+
+#define CLI_MAX_TOKENS 32
+#define CLI_LINE_MAX 180
+#define CLI_HISTORY_SIZE 8
+#define FS_MAX_NAME 31
+
+// Foldery systemowe. Ani ich, ani lezacych w nich plikow .keep nie da sie usunac.
+const char* const SYSTEM_DIRS[] = {
+    "/user", "/user/web", "/user/audio", "/user/exec"
+};
+
+// Wyjscie terminala: port szeregowy, plik (przekierowanie > i >>) oraz ekran skryptu.
+class TermPrint : public Print {
+public:
+    File redirect;
+    bool redirecting = false;
+    bool redirectFailed = false;
+    bool capture = false;
+    bool screenChanged = false;
+    char lines[4][22] = {};
+
+    bool remote = false;        // wynik polecenia idzie do przegladarki
+    bool logging = false;       // ktos jest zalogowany zdalnie
+    String log;                 // tekst programu czekajacy na odebranie
+
+    using Print::write;
+
+    size_t write(uint8_t c) override { return write(&c, 1); }
+
+    size_t write(const uint8_t* data, size_t size) override {
+        if (redirecting) {
+            if (redirect.write(data, size) != size) redirectFailed = true;
+            return size;
+        }
+
+        if (remote) {
+            for (size_t i = 0; i < size; i++) {
+                remoteBuffer[remoteCount++] = data[i];
+                if (remoteCount == sizeof(remoteBuffer)) flushRemote();
+            }
+            return size;
+        }
+
+        if (serialPortStarted) {
+            Serial.write(data, size);
+            serialTxBytes += size;
+        }
+
+        if (capture && logging) {
+            log.concat((const char*)data, size);
+            if (log.length() > 1500) log.remove(0, log.length() - 1000);
+        }
+
+        if (capture) {
+            for (size_t i = 0; i < size; i++) captureChar((char)data[i]);
+        }
+
+        return size;
+    }
+
+    void error(const __FlashStringHelper* message) {
+        bool wasRedirecting = redirecting;
+        redirecting = false;
+        print(F("ERR: "));
+        println(message);
+        redirecting = wasRedirecting;
+    }
+
+    void flushRemote() {
+        if (remoteCount) server.sendContent(remoteBuffer, remoteCount);
+        remoteCount = 0;
+    }
+
+    void clearScreen() {
+        memset(lines, 0, sizeof(lines));
+        column = 0;
+        newlinePending = false;
+        screenChanged = true;
+    }
+
+private:
+    char remoteBuffer[200];
+    size_t remoteCount = 0;
+    uint8_t column = 0;
+    bool newlinePending = false;
+
+    void captureChar(char c) {
+        if (c == '\n') {
+            if (newlinePending) scroll();
+            newlinePending = true;
+            return;
+        }
+
+        if (c == '\t') c = ' ';
+        if (c < 32 || c > 126) return;
+        if (newlinePending || column >= 21) scroll();
+
+        lines[3][column++] = c;
+        lines[3][column] = '\0';
+        screenChanged = true;
+    }
+
+    void scroll() {
+        memmove(lines[0], lines[1], sizeof(lines[0]) * 3);
+        memset(lines[3], 0, sizeof(lines[3]));
+        column = 0;
+        newlinePending = false;
+        screenChanged = true;
+    }
+};
+
+TermPrint Term;
+
+String cliDirectory = "/user";
+String cliHistory[CLI_HISTORY_SIZE];
+int cliHistoryCount = 0;
+int cliHistoryCursor = 0;
+
+File scriptFile;
+String scriptPath = "";
+bool scriptRunning = false;
+unsigned long beepUntil = 0;
+
+MiniCS* program = nullptr;          // dzialajacy program C#
+bool programFrameHeld = false;      // ostatnia klatka czeka na przycisk
+bool serialBorrowed = false;        // port otwarty tylko na czas programu
+
+bool inExecutables = false;
+bool execShowOutput = false;
+int execSelected = 0;
+int execScroll = 0;
+unsigned long execLastDraw = 0;
+
+enum HotspotEdit {
+    HOTSPOT_EDIT_NONE,
+    HOTSPOT_EDIT_SSID,
+    HOTSPOT_EDIT_PASSWORD,
+    HOTSPOT_EDIT_REMOTE
+};
+
+bool inHotspotSettings = false;
+int hotspotSelected = 0;
+int hotspotClients = 0;
+HotspotEdit hotspotEdit = HOTSPOT_EDIT_NONE;
+String hotspotInput;
+int hotspotChar = 65;
+bool hotspotInputError = false;
+
+bool uploadSessionActive = false;
+
+unsigned long remotePressUntil[5] = {};
+bool remotePressActive[5] = {};
+
+bool inRemoteSettings = false;
+bool remoteEnabled = false;
+bool remoteServerStarted = false;
+String remotePassword;
+String remoteToken;
+unsigned long remoteLastSeen = 0;
+unsigned long remoteLastFailure = 0;
+uint8_t remoteFailures = 0;
+
+bool rebootPending = false;
+unsigned long rebootAt = 0;
+
+// --------------------------------------------------
 // GENERAL
 // --------------------------------------------------
 
@@ -321,6 +514,9 @@ void startSerialPort() {
 
     serialPortStarted = true;
     serialLastActivity = millis();
+
+    Term.println(F("\r\n" DEVICE_NAME " " FIRMWARE_VERSION " - type help"));
+    printPrompt();
 }
 
 void stopSerialPort() {
@@ -363,154 +559,1800 @@ void appendSerialDisplayLine(const String& line) {
     }
 }
 
-String serialReadPath(const String& requested) {
-    String path = requested;
-    if (!path.startsWith("/")) path = "/user/" + path;
-    if (!path.startsWith("/user/") && path != "/user") return "";
-    if (path.indexOf("..") >= 0 || path.indexOf('\\') >= 0) return "";
-    return path;
+// --------------------------------------------------
+// USER FILES
+// --------------------------------------------------
+
+bool pathIsDirectory(const String& path) {
+    File file = LittleFS.open(path, "r");
+    bool result = file && file.isDirectory();
+    if (file) file.close();
+    return result;
 }
 
-void serialPrintFileList(const String& requestedPath) {
-    String path = serialReadPath(requestedPath);
-    if (path.length() == 0) {
-        Serial.println("ERR: path must be inside /user");
-        return;
+// Zamienia sciezke (wzgledna, "~", ".", "..") na bezwzgledna.
+// Zwraca false, jesli wychodzi poza /user.
+bool resolveUserPath(const String& requested, const String& base, String& result) {
+    String full = requested;
+
+    if (full.length() == 0) full = base;
+    else if (full == "~" || full.startsWith("~/")) full = "/user" + full.substring(1);
+    else if (!full.startsWith("/")) full = base + "/" + full;
+
+    result = "";
+    if (full.indexOf('\\') >= 0) return false;
+
+    int position = 0;
+    int length = full.length();
+
+    while (position < length) {
+        int slash = full.indexOf('/', position);
+        if (slash < 0) slash = length;
+
+        String segment = full.substring(position, slash);
+        position = slash + 1;
+
+        if (segment.length() == 0 || segment == ".") continue;
+
+        if (segment == "..") {
+            int cut = result.lastIndexOf('/');
+            if (cut < 0) return false;
+            result = result.substring(0, cut);
+            continue;
+        }
+
+        if (segment.length() > FS_MAX_NAME) return false;
+
+        result += "/";
+        result += segment;
     }
-    Dir dir = LittleFS.openDir(path);
-    Serial.println("NAME\\tTYPE\\tSIZE");
-    while (dir.next()) {
-        String name = dir.fileName();
-        Serial.print(name);
-        Serial.print('\\t');
-        Serial.print(dir.isDirectory() ? "DIR" : "FILE");
-        Serial.print('\\t');
-        Serial.println((unsigned int)dir.fileSize());
-    }
-    Serial.println("OK");
+
+    return result == "/user" || result.startsWith("/user/");
 }
 
-struct SerialCLIArgs {
-    String positional[12];
-    String names[16];
-    String values[16];
-    bool hasValue[16];
-    int positionalCount = 0;
-    int optionCount = 0;
-};
+bool normalizeUserPath(const String& requested, String& result) {
+    return resolveUserPath(requested, "/user", result);
+}
 
+bool isProtectedPath(const String& path) {
+    for (const char* directory : SYSTEM_DIRS) {
+        if (path == directory || path == String(directory) + "/.keep") return true;
+    }
+
+    return false;
+}
+
+// Plik (lub folder z plikiem), ktory jest teraz uruchomiony albo odtwarzany.
+bool isPathBusy(const String& path) {
+    String prefix = path + "/";
+
+    if (scriptRunning && (scriptPath == path || scriptPath.startsWith(prefix))) return true;
+
+    if (audioPlaying) {
+        String audioPath = "/user/audio/" + audioCurrentName;
+        if (audioPath == path || audioPath.startsWith(prefix)) return true;
+    }
+
+    return false;
+}
+
+bool makeDirectories(const String& path) {
+    int slash = path.indexOf('/', 1);
+
+    while (slash > 0) {
+        String parent = path.substring(0, slash);
+        if (!LittleFS.exists(parent)) LittleFS.mkdir(parent);
+        slash = path.indexOf('/', slash + 1);
+    }
+
+    if (!LittleFS.exists(path)) LittleFS.mkdir(path);
+    return pathIsDirectory(path);
+}
+
+bool removeTree(const String& path, int depth) {
+    if (isProtectedPath(path) || isPathBusy(path)) return false;
+    if (!pathIsDirectory(path)) return LittleFS.remove(path);
+    if (depth >= 6) return false;
+
+    // LittleFS sam kasuje pusty folder, dlatego sprawdzamy go przed kazdym odczytem.
+    while (pathIsDirectory(path)) {
+        String child;
+        {
+            Dir dir = LittleFS.openDir(path);
+            if (dir.next()) child = dir.fileName();
+        }
+
+        if (child.length() == 0) return LittleFS.rmdir(path);
+        if (!removeTree(path + "/" + child, depth + 1)) return false;
+        yield();
+    }
+
+    return true;
+}
+
+// Jedyna droga usuwania danych uzytkownika. Odtwarza folder nadrzedny,
+// ktory LittleFS kasuje razem z ostatnim plikiem.
+bool removeUserPath(const String& path) {
+    bool removed = removeTree(path, 0);
+    makeDirectories(getParentDirectory(path));
+    return removed;
+}
+
+bool isProgramFile(const String& name) {
+    String lower = name;
+    lower.toLowerCase();
+    return lower.endsWith(".cs");
+}
+
+// --------------------------------------------------
+// COMMAND LINE PARSER
+// --------------------------------------------------
+
+// Niecytowane > i >> staja sie osobnymi tokenami "\x01" i "\x01\x01",
+// dzieki czemu tekst ">" w cudzyslowie pozostaje zwyklym tekstem.
 bool tokenizeCLI(const String& input, String tokens[], int& count, String& error) {
     count = 0;
     String token;
     char quote = 0;
     bool escape = false;
     bool started = false;
-    for (unsigned int i = 0; i < input.length(); i++) {
-        char c = input[i];
-        if (escape) { token += c; escape = false; started = true; continue; }
-        if (c == '\\' && quote != '\'') { escape = true; started = true; continue; }
-        if (quote) { if (c == quote) quote = 0; else token += c; started = true; continue; }
-        if (c == '\'' || c == '"') { quote = c; started = true; continue; }
-        if (c == ' ' || c == '\t') {
-            if (started) { if (count >= 32) { error = "too many arguments"; return false; } tokens[count++] = token; token = ""; started = false; }
+
+    for (unsigned int i = 0; i <= input.length(); i++) {
+        bool end = i == input.length();
+        char c = end ? ' ' : input[i];
+
+        if (!end) {
+            if (escape) { token += c; escape = false; started = true; continue; }
+            if (c == '\\' && quote != '\'') { escape = true; started = true; continue; }
+            if (quote) { if (c == quote) quote = 0; else token += c; continue; }
+            if (c == '\'' || c == '"') { quote = c; started = true; continue; }
+        } else {
+            if (escape) token += '\\';
+            if (quote) { error = "unclosed quote"; return false; }
+        }
+
+        bool redirect = c == '>';
+
+        if (c == ' ' || c == '\t' || redirect) {
+            if (started) {
+                if (count >= CLI_MAX_TOKENS) { error = "too many arguments"; return false; }
+                tokens[count++] = token;
+                token = "";
+                started = false;
+            }
+
+            if (redirect) {
+                if (count >= CLI_MAX_TOKENS) { error = "too many arguments"; return false; }
+                tokens[count] = "\x01";
+                if (i + 1 < input.length() && input[i + 1] == '>') { tokens[count] += "\x01"; i++; }
+                count++;
+            }
+
             continue;
         }
-        token += c; started = true;
+
+        token += c;
+        started = true;
     }
-    if (escape) token += '\\';
-    if (quote) { error = "unclosed quote"; return false; }
-    if (started) { if (count >= 32) { error = "too many arguments"; return false; } tokens[count++] = token; }
+
     return true;
 }
 
 bool parseCLIArgs(String tokens[], int count, int start, SerialCLIArgs& out) {
     for (int i = start; i < count; i++) {
         String t = tokens[i];
-        if (t == "--") { for (int j=i+1; j<count; j++) { if(out.positionalCount>=12)return false; out.positional[out.positionalCount++]=tokens[j]; } return true; }
-        if (t.startsWith("--") && t.length()>2) {
-            String name=t.substring(2), value=""; bool has=false; int eq=name.indexOf('=');
-            if(eq>=0){value=name.substring(eq+1);name=name.substring(0,eq);has=true;}
-            else if(i+1<count && !tokens[i+1].startsWith("-")){value=tokens[++i];has=true;}
-            if(out.optionCount>=16 || name.length()==0)return false;
-            out.names[out.optionCount]=name;out.values[out.optionCount]=value;out.hasValue[out.optionCount]=has;out.optionCount++;
-        } else if(t.length()>1 && t[0]=='-' && t[1]!='-') {
-            for(unsigned int k=1;k<t.length();k++){if(out.optionCount>=16)return false;out.names[out.optionCount]=String(t[k]);out.values[out.optionCount]="";out.hasValue[out.optionCount]=false;out.optionCount++;}
-        } else { if(out.positionalCount>=12)return false;out.positional[out.positionalCount++]=t; }
+
+        if (t == "--") {
+            for (int j = i + 1; j < count; j++) {
+                if (out.positionalCount >= 12) return false;
+                out.positional[out.positionalCount++] = tokens[j];
+            }
+            return true;
+        }
+
+        if (t.startsWith("--") && t.length() > 2) {
+            String name = t.substring(2), value = "";
+            bool has = false;
+            int eq = name.indexOf('=');
+
+            if (eq >= 0) { value = name.substring(eq + 1); name = name.substring(0, eq); has = true; }
+            else if (i + 1 < count && !tokens[i + 1].startsWith("-")) { value = tokens[++i]; has = true; }
+
+            if (out.optionCount >= 16 || name.length() == 0) return false;
+            out.names[out.optionCount] = name;
+            out.values[out.optionCount] = value;
+            out.hasValue[out.optionCount] = has;
+            out.optionCount++;
+        } else if (t.length() > 1 && t[0] == '-') {
+            for (unsigned int k = 1; k < t.length(); k++) {
+                if (out.optionCount >= 16) return false;
+                out.names[out.optionCount] = String(t[k]);
+                out.values[out.optionCount] = "";
+                out.hasValue[out.optionCount] = false;
+                out.optionCount++;
+            }
+        } else {
+            if (out.positionalCount >= 12) return false;
+            out.positional[out.positionalCount++] = t;
+        }
     }
+
     return true;
 }
 
-int cliOptionIndex(const SerialCLIArgs& a,const String& n){for(int i=0;i<a.optionCount;i++)if(a.names[i]==n)return i;return -1;}
-String cliOption(const SerialCLIArgs& a,const String& n,const String& fallback=""){int i=cliOptionIndex(a,n);return i>=0&&a.hasValue[i]?a.values[i]:fallback;}
-bool cliHas(const SerialCLIArgs& a,const String& n){return cliOptionIndex(a,n)>=0;}
-
-bool normalizeUserPath(const String& requested,String& result){
-    result=requested;if(result.length()==0)result="/user";if(!result.startsWith("/"))result="/user/"+result;
-    if((!result.startsWith("/user/")&&result!="/user")||result.indexOf("..")>=0||result.indexOf('\\')>=0)return false;
-    while(result.length()>6&&result.endsWith("/"))result.remove(result.length()-1);return true;
+int cliOptionIndex(const SerialCLIArgs& a, const String& n) {
+    for (int i = 0; i < a.optionCount; i++) if (a.names[i] == n) return i;
+    return -1;
 }
 
-void startSelfHostedWiFi(){
+String cliOption(const SerialCLIArgs& a, const String& n, const String& fallback = "") {
+    int i = cliOptionIndex(a, n);
+    return i >= 0 && a.hasValue[i] ? a.values[i] : fallback;
+}
+
+bool cliHas(const SerialCLIArgs& a, const String& n) {
+    return cliOptionIndex(a, n) >= 0;
+}
+
+// Prosty wzorzec z * i ?
+bool globMatch(const char* pattern, const char* text) {
+    const char* star = nullptr;
+    const char* retry = nullptr;
+
+    while (*text) {
+        if (*pattern == '*') { star = pattern++; retry = text; }
+        else if (*pattern == '?' || *pattern == *text) { pattern++; text++; }
+        else if (star) { pattern = star + 1; text = ++retry; }
+        else return false;
+    }
+
+    while (*pattern == '*') pattern++;
+    return *pattern == '\0';
+}
+
+// --------------------------------------------------
+// HOTSPOT CONTROL
+// --------------------------------------------------
+
+// Tryb stacji, ktory nie wylacza dzialajacego hotspotu.
+void enableStationMode() {
+    WiFi.mode(wifiApStarted ? WIFI_AP_STA : WIFI_STA);
+}
+
+void startSelfHostedWiFi() {
+    wifiApAutoStartPending = false;
     if (wifiApStarted) WiFi.softAPdisconnect(true);
-    if(!wifiStorage.apSSID[0])strlcpy(wifiStorage.apSSID,"SHITBOX-SETUP",sizeof(wifiStorage.apSSID));
-    if(strlen(wifiStorage.apPassword)<8)strlcpy(wifiStorage.apPassword,"change-me-2137",sizeof(wifiStorage.apPassword));
-    WiFi.mode(WIFI_AP_STA);wifiApStarted=WiFi.softAP(wifiStorage.apSSID,wifiStorage.apPassword);
-    Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("started"):F("failed"));
-    if(wifiApStarted){Serial.print(F("SSID: "));Serial.println(wifiStorage.apSSID);Serial.print(F("Password: "));Serial.println(wifiStorage.apPassword);Serial.print(F("AP IP: "));Serial.println(WiFi.softAPIP());}
-}
-void stopSelfHostedWiFi(){wifiApAutoStartPending=false;WiFi.softAPdisconnect(true);wifiApStarted=false;WiFi.mode(WIFI_STA);}
+    if (!wifiStorage.apSSID[0]) strlcpy(wifiStorage.apSSID, "SHITBOX-SETUP", sizeof(wifiStorage.apSSID));
+    if (strlen(wifiStorage.apPassword) < 8) strlcpy(wifiStorage.apPassword, "change-me-2137", sizeof(wifiStorage.apPassword));
 
-void printCLIHelp(const String& topic=""){
-    if(topic==""){Serial.println(F("SHITBOX CLI - command [args] [--key=value] [--key value] [-abc]"));Serial.println(F("Quotes and escapes supported: --ssid=\"My WiFi\""));Serial.println(F("Commands: help status wifi ls cat write mkdir rm uploader"));Serial.println(F("Use help wifi / help uploader for details."));}
-    else if(topic=="wifi"){Serial.println(F("wifi status|scan|connect|disconnect|ap"));Serial.println(F("wifi connect --ssid=\"name\" --password=\"pass\""));Serial.println(F("wifi ap start|stop|status|auto on|off"));Serial.println(F("wifi ap config --ssid=\"SHITBOX-SETUP\" --password=\"min 8 chars\""));}
-    else if(topic=="uploader"){Serial.println(F("uploader on|off|status|path <dir>"));Serial.println(F("uploader path --dir=/user/web"));}
-    else if(topic=="ls")Serial.println(F("ls [path] [--path=/user] [-l]"));
-    else if(topic=="write")Serial.println(F("write <path> \"text with spaces\""));
-    else Serial.println(F("No detailed help for this command."));
+    WiFi.mode(WIFI_AP_STA);
+    wifiApStarted = WiFi.softAP(wifiStorage.apSSID, wifiStorage.apPassword);
+    screenDirty = true;
 }
 
-void processSerialCommand(String command){
-    command.trim();if(!command.length())return;
-    String tokens[32],error;int count=0;if(!tokenizeCLI(command,tokens,count,error)){Serial.print(F("ERR: "));Serial.println(error);return;}
-    String verb=tokens[0];verb.toLowerCase();SerialCLIArgs a;if(!parseCLIArgs(tokens,count,1,a)){Serial.println(F("ERR: invalid arguments"));return;}
-    String first=a.positionalCount?a.positional[0]:"";String second=a.positionalCount>1?a.positional[1]:"";
-    if(verb=="help"||verb=="?")printCLIHelp(first);
-    else if(verb=="status"){
-        Serial.print(F("Device: "));Serial.println(DEVICE_NAME);Serial.print(F("Firmware: "));Serial.println(FIRMWARE_VERSION);Serial.print(F("Uptime: "));Serial.println(getUptime());Serial.print(F("WiFi: "));Serial.println(getWifiStatusText());Serial.print(F("IP: "));Serial.println(getDeviceIP());Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("ON"):F("OFF"));Serial.print(F("Heap: "));Serial.println(ESP.getFreeHeap());Serial.println(F("OK"));
-    } else if(verb=="wifi"){
-        String action=first;action.toLowerCase();
-        if(action==""||action=="status"){
-            Serial.print(F("Status: "));Serial.println(getWifiStatusText());Serial.print(F("SSID: "));Serial.println(WiFi.status()==WL_CONNECTED?WiFi.SSID():String("none"));Serial.print(F("IP: "));Serial.println(getDeviceIP());Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("ON"):F("OFF"));if(wifiApStarted){Serial.print(F("AP SSID: "));Serial.println(wifiStorage.apSSID);Serial.print(F("AP IP: "));Serial.println(WiFi.softAPIP());}
-        }else if(action=="scan"){
-            Serial.println(F("Scanning..."));int n=WiFi.scanNetworks();if(n<0)Serial.println(F("ERR: scan failed"));else{for(int i=0;i<n;i++){Serial.print(WiFi.SSID(i));Serial.print(F("  "));Serial.print(WiFi.RSSI(i));Serial.print(F(" dBm  "));Serial.println(WiFi.encryptionType(i)==ENC_TYPE_NONE?F("OPEN"):F("SECURED"));}Serial.println(F("OK"));}WiFi.scanDelete();
-        }else if(action=="disconnect"){WiFi.disconnect();Serial.println(F("OK: disconnected"));}
-        else if(action=="connect"){
-            String ssid=cliOption(a,"ssid",cliOption(a,"s"));String pass=cliOption(a,"password",cliOption(a,"p"));if(!ssid.length()&&a.positionalCount>1)ssid=second;if(!pass.length()&&a.positionalCount>2)pass=a.positional[2];if(!ssid.length())Serial.println(F("Usage: wifi connect --ssid=\"name\" --password=\"pass\""));else{beginWifiConnection(ssid,pass);Serial.print(F("Connecting to "));Serial.println(ssid);}
-        }else if(action=="ap"){
-            String sub=second;sub.toLowerCase();
-            if(sub=="start")startSelfHostedWiFi();
-            else if(sub=="stop"){stopSelfHostedWiFi();Serial.println(F("OK: hotspot stopped"));}
-            else if(sub=="status"||sub==""){Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("ON"):F("OFF"));Serial.print(F("SSID: "));Serial.println(wifiStorage.apSSID);Serial.print(F("AP IP: "));Serial.println(WiFi.softAPIP());Serial.print(F("Auto fallback: "));Serial.println(wifiStorage.apAutoStart?F("ON"):F("OFF"));}
-            else if(sub=="config"){
-                String ssid=cliOption(a,"ssid",cliOption(a,"s",String(wifiStorage.apSSID)));String pass=cliOption(a,"password",cliOption(a,"p"));if(ssid.length()<1||ssid.length()>32||pass.length()<8||pass.length()>63)Serial.println(F("ERR: SSID 1-32 chars; password 8-63 chars"));else{strlcpy(wifiStorage.apSSID,ssid.c_str(),sizeof(wifiStorage.apSSID));strlcpy(wifiStorage.apPassword,pass.c_str(),sizeof(wifiStorage.apPassword));saveWifiStorage();Serial.println(F("OK: AP credentials saved"));if(wifiApStarted)startSelfHostedWiFi();}
-            }else if(sub=="auto"){String v=a.positionalCount>2?a.positional[2]:"off";v.toLowerCase();wifiStorage.apAutoStart=(v=="on"||v=="true"||v=="1");saveWifiStorage();Serial.println(wifiStorage.apAutoStart?F("OK: fallback ON"):F("OK: fallback OFF"));}
-            else Serial.println(F("Usage: wifi ap start|stop|status|config|auto"));
-        }else Serial.println(F("ERR: unknown wifi action"));
-    }else if(verb=="ls"){
-        String requested=cliOption(a,"path",first.length()?first:String("/user"));String path;if(!normalizeUserPath(requested,path)){Serial.println(F("ERR: path outside /user"));return;}Dir dir=LittleFS.openDir(path);Serial.println(F("NAME\tTYPE\tSIZE"));while(dir.next()){Serial.print(dir.fileName());Serial.print('\t');Serial.print(dir.isDirectory()?F("DIR"):F("FILE"));Serial.print('\t');Serial.println((unsigned int)dir.fileSize());}Serial.println(F("OK"));
-    }else if(verb=="cat"||verb=="rm"||verb=="mkdir"){
-        String requested=cliOption(a,"path",first),path;if(!normalizeUserPath(requested,path)||path=="/user"){Serial.println(F("ERR: invalid path"));return;}
-        if(verb=="cat"){File f=LittleFS.open(path,"r");if(!f||f.isDirectory())Serial.println(F("ERR: cannot open file"));else{while(f.available())Serial.write(f.read());f.close();Serial.println();Serial.println(F("OK"));}}
-        else if(verb=="rm")Serial.println(LittleFS.remove(path)?F("OK: removed"):F("ERR: remove failed"));else Serial.println(LittleFS.mkdir(path)?F("OK: directory created"):F("ERR: mkdir failed"));
-    }else if(verb=="write"){
-        String requested=cliOption(a,"path",first);String content=cliOption(a,"text");if(!content.length()&&a.positionalCount>1){for(int i=1;i<a.positionalCount;i++){if(i>1)content+=' ';content+=a.positional[i];}}String path;if(!normalizeUserPath(requested,path)||!content.length())Serial.println(F("Usage: write <path> \"text\""));else{File f=LittleFS.open(path,"w");if(!f)Serial.println(F("ERR: cannot create file"));else{size_t n=f.print(content);f.close();Serial.println(n==content.length()?F("OK: written"):F("ERR: write failed"));}}
-    }else if(verb=="uploader"){
-        String action=first;action.toLowerCase();if(action=="on"){fileUploaderEnabled=true;startWebServer();Serial.println(F("OK: uploader enabled"));}else if(action=="off"){fileUploaderEnabled=false;Serial.println(F("OK: uploader disabled"));}else if(action=="path"){
-            String requested=cliOption(a,"dir",second.length()?second:String("/user/web")),path;if(!normalizeUserPath(requested,path)||!LittleFS.exists(path))Serial.println(F("ERR: directory must exist inside /user"));else{uploadDestinationDirectory=path;Serial.print(F("OK: path = "));Serial.println(path);}
-        }else{Serial.print(F("Uploader: "));Serial.println(fileUploaderEnabled?F("ON"):F("OFF"));Serial.print(F("Default path: "));Serial.println(uploadDestinationDirectory);}
-    }else Serial.println(F("ERR: unknown command; type help"));
+void stopSelfHostedWiFi() {
+    wifiApAutoStartPending = false;
+    WiFi.softAPdisconnect(true);
+    wifiApStarted = false;
+    WiFi.mode(WIFI_STA);
+    screenDirty = true;
 }
+
+bool setHotspotCredentials(const String& ssid, const String& password) {
+    if (ssid.length() < 1 || ssid.length() > 32 ||
+        password.length() < 8 || password.length() > 63) return false;
+
+    strlcpy(wifiStorage.apSSID, ssid.c_str(), sizeof(wifiStorage.apSSID));
+    strlcpy(wifiStorage.apPassword, password.c_str(), sizeof(wifiStorage.apPassword));
+    saveWifiStorage();
+
+    if (wifiApStarted) startSelfHostedWiFi();
+    return true;
+}
+
+// --------------------------------------------------
+// TERMINAL COMMANDS
+// --------------------------------------------------
+
+void printPrompt() {
+    if (Term.remote) return;    // strona rysuje wlasny znak zachety
+
+    bool wasCapturing = Term.capture;
+    Term.capture = false;
+    Term.print(F("shitbox:"));
+    Term.print(cliDirectory);
+    Term.print(F("$ "));
+    Term.capture = wasCapturing;
+}
+
+void printCLIHelp(const String& topic) {
+    if (topic == "wifi") {
+        Term.println(F("wifi status|scan|disconnect"));
+        Term.println(F("wifi connect --ssid=\"name\" --password=\"pass\""));
+        Term.println(F("wifi ap start|stop|status"));
+        Term.println(F("wifi ap auto on|off"));
+        Term.println(F("wifi ap config --ssid=\"name\" --password=\"min 8 chars\""));
+    } else if (topic == "uploader") {
+        Term.println(F("uploader on|off|status"));
+        Term.println(F("uploader path <dir>"));
+    } else if (topic == "ui") {
+        Term.println(F("ui lock [\"text\"]   blank screen, buttons off (until reboot)"));
+        Term.println(F("ui unlock | ui status"));
+        Term.println(F("ui home|games|apps|settings|exec|files|uploader|audio|clock|hotspot|remote"));
+        Term.println(F("ui press ok|up|down|left|right [ms]"));
+    } else if (topic == "remote") {
+        Term.println(F("remote password \"6-63 chars\""));
+        Term.println(F("remote on|off|status"));
+        Term.println(F("Then open http://<ip>/terminal in a browser on the same network."));
+    } else if (topic == "run" || topic == "cs") {
+        Term.println(F("run <file>   also: ./file"));
+        Term.println(F(".cs  small C# program"));
+        Term.println(F("     using System; Display; Images; Input; Serial; Sound; UI;"));
+        Term.println(F("Ctrl+C or 'kill' stops it."));
+    } else {
+        Term.println(F("Files:   ls [-la] cd pwd cat head tail grep [-inv] wc find du"));
+        Term.println(F("         touch mkdir rmdir rm [-r] cp mv write df"));
+        Term.println(F("System:  status uname uptime date free ps ifconfig whoami"));
+        Term.println(F("         hostname history clear echo beep reboot"));
+        Term.println(F("Programs: run kill"));
+        Term.println(F("Device:  wifi uploader ui remote"));
+        Term.println(F("Output to a file: command > file, command >> file"));
+        Term.println(F("Details: help wifi | uploader | ui | remote | run"));
+    }
+}
+
+bool readTextLine(File& file, String& line, unsigned int limit) {
+    line = "";
+    if (!file.available()) return false;
+
+    while (file.available()) {
+        char c = (char)file.read();
+        if (c == '\n') break;
+        if (c != '\r' && line.length() < limit) line += c;
+    }
+
+    return true;
+}
+
+bool openTextFile(const String& argument, File& file) {
+    String path;
+
+    if (argument.length() == 0) { Term.error(F("missing file name")); return false; }
+    if (!resolveUserPath(argument, cliDirectory, path)) { Term.error(F("invalid path (must be inside /user)")); return false; }
+    if (pathIsDirectory(path)) { Term.error(F("is a directory")); return false; }
+
+    file = LittleFS.open(path, "r");
+    if (!file) { Term.error(F("no such file")); return false; }
+    return true;
+}
+
+// Sprawdza, czy pod sciezka wolno zapisac plik.
+bool checkWritablePath(const String& path) {
+    if (isProtectedPath(path)) { Term.error(F("protected system file")); return false; }
+    if (isPathBusy(path)) { Term.error(F("file is in use")); return false; }
+    if (pathIsDirectory(path)) { Term.error(F("is a directory")); return false; }
+    if (!pathIsDirectory(getParentDirectory(path))) { Term.error(F("no such directory")); return false; }
+    return true;
+}
+
+void printListEntry(const String& name, bool directory, size_t size, bool details) {
+    if (details) {
+        char prefix[20];
+        snprintf(prefix, sizeof(prefix), "%c %8u  ", directory ? 'd' : '-', directory ? 0U : (unsigned int)size);
+        Term.print(prefix);
+    }
+
+    Term.print(name);
+    Term.println(directory ? "/" : "");
+}
+
+void commandList(const SerialCLIArgs& a) {
+    String path;
+    String requested = cliOption(a, "path", a.positionalCount ? a.positional[0] : String(""));
+
+    if (!resolveUserPath(requested, cliDirectory, path)) { Term.error(F("invalid path (must be inside /user)")); return; }
+
+    bool details = cliHas(a, "l");
+    bool all = cliHas(a, "a");
+
+    if (!pathIsDirectory(path)) {
+        File file = LittleFS.open(path, "r");
+        if (!file) { Term.error(F("no such file or directory")); return; }
+        printListEntry(path.substring(path.lastIndexOf('/') + 1), false, file.size(), details);
+        file.close();
+        return;
+    }
+
+    Dir dir = LittleFS.openDir(path);
+
+    while (dir.next()) {
+        String name = dir.fileName();
+        if (!all && name.startsWith(".")) continue;
+        bool directory = dir.isDirectory();
+        printListEntry(name, directory, directory ? 0 : dir.fileSize(), details);
+        yield();
+    }
+}
+
+// find (wypisuje) i du (sumuje) korzystaja z tego samego przejscia po drzewie.
+size_t walkTree(const String& path, const String& pattern, bool printMatches, int depth) {
+    size_t total = 0;
+    if (depth >= 6) return 0;
+
+    Dir dir = LittleFS.openDir(path);
+
+    while (dir.next()) {
+        String name = dir.fileName();
+        String child = path + "/" + name;
+
+        if (printMatches && globMatch(pattern.c_str(), name.c_str())) Term.println(child);
+        if (dir.isDirectory()) total += walkTree(child, pattern, printMatches, depth + 1);
+        else total += dir.fileSize();
+        yield();
+    }
+
+    return total;
+}
+
+void commandCat(const SerialCLIArgs& a) {
+    String argument = cliOption(a, "path", a.positionalCount ? a.positional[0] : String(""));
+    int count = a.positionalCount > 1 ? a.positionalCount : 1;
+
+    for (int i = 0; i < count; i++) {
+        File file;
+        if (!openTextFile(i == 0 ? argument : a.positional[i], file)) return;
+
+        uint8_t buffer[128];
+        uint8_t last = '\n';
+
+        while (file.available()) {
+            size_t size = file.read(buffer, sizeof(buffer));
+            if (size == 0) break;
+            Term.write(buffer, size);
+            last = buffer[size - 1];
+            yield();
+        }
+
+        file.close();
+        if (last != '\n' && !Term.redirecting) Term.println();
+    }
+}
+
+// head/tail: "head file", "head -n 5 file", "head -5 file"
+void commandHeadTail(const SerialCLIArgs& a, bool tail) {
+    long limit = 10;
+    int fileIndex = 0;
+    String digits;
+
+    for (int i = 0; i < a.optionCount; i++) {
+        if (a.names[i].length() == 1 && isDigit(a.names[i][0])) digits += a.names[i];
+    }
+
+    if (digits.length()) limit = digits.toInt();
+    else if (cliHas(a, "n") && a.positionalCount > 1) { limit = a.positional[0].toInt(); fileIndex = 1; }
+
+    if (limit < 1) { Term.error(F("invalid line count")); return; }
+
+    File file;
+    if (!openTextFile(a.positionalCount > fileIndex ? a.positional[fileIndex] : String(""), file)) return;
+
+    String line;
+    long skip = 0;
+
+    if (tail) {
+        long total = 0;
+        while (readTextLine(file, line, 0)) { total++; yield(); }
+        skip = total > limit ? total - limit : 0;
+        file.seek(0, SeekSet);
+    }
+
+    for (long i = 0; i < skip + limit && readTextLine(file, line, i < skip ? 0 : 512); i++) {
+        if (i >= skip) Term.println(line);
+        yield();
+    }
+
+    file.close();
+}
+
+void commandGrep(const SerialCLIArgs& a) {
+    if (a.positionalCount < 2) { Term.error(F("usage: grep [-inv] text file")); return; }
+
+    File file;
+    if (!openTextFile(a.positional[1], file)) return;
+
+    bool ignoreCase = cliHas(a, "i");
+    bool invert = cliHas(a, "v");
+    bool numbers = cliHas(a, "n");
+    String needle = a.positional[0];
+    if (ignoreCase) needle.toLowerCase();
+
+    String line;
+    unsigned long number = 0;
+
+    while (readTextLine(file, line, 512)) {
+        number++;
+        String candidate = line;
+        if (ignoreCase) candidate.toLowerCase();
+
+        if ((candidate.indexOf(needle) >= 0) != invert) {
+            if (numbers) { Term.print(number); Term.print(':'); }
+            Term.println(line);
+        }
+        yield();
+    }
+
+    file.close();
+}
+
+void commandWordCount(const SerialCLIArgs& a) {
+    File file;
+    if (!openTextFile(a.positionalCount ? a.positional[0] : String(""), file)) return;
+
+    unsigned long lines = 0, words = 0, bytes = 0;
+    bool inWord = false;
+    uint8_t buffer[128];
+
+    while (file.available()) {
+        size_t size = file.read(buffer, sizeof(buffer));
+        if (size == 0) break;
+
+        for (size_t i = 0; i < size; i++) {
+            bool space = isspace(buffer[i]);
+            if (buffer[i] == '\n') lines++;
+            if (!space && !inWord) words++;
+            inWord = !space;
+        }
+
+        bytes += size;
+        yield();
+    }
+
+    file.close();
+    Term.printf_P(PSTR("%lu lines  %lu words  %lu bytes\r\n"), lines, words, bytes);
+}
+
+void commandCopyMove(const SerialCLIArgs& a, bool move) {
+    String source, destination;
+
+    if (a.positionalCount != 2) { Term.error(F("usage: cp|mv source destination")); return; }
+
+    if (!resolveUserPath(a.positional[0], cliDirectory, source) ||
+        !resolveUserPath(a.positional[1], cliDirectory, destination)) {
+        Term.error(F("invalid path (must be inside /user)"));
+        return;
+    }
+
+    if (!LittleFS.exists(source)) { Term.error(F("no such file")); return; }
+
+    if (pathIsDirectory(destination)) {
+        destination += source.substring(source.lastIndexOf('/'));
+    }
+
+    if (source == destination) { Term.error(F("source and destination are the same")); return; }
+    if (!checkWritablePath(destination)) return;
+
+    if (move) {
+        if (isProtectedPath(source)) { Term.error(F("protected system file or directory")); return; }
+        if (isPathBusy(source)) { Term.error(F("file is in use")); return; }
+        if (destination.startsWith(source + "/")) { Term.error(F("cannot move a directory into itself")); return; }
+        if (!LittleFS.rename(source, destination)) Term.error(F("move failed"));
+        if (!pathIsDirectory(cliDirectory)) cliDirectory = "/user";
+        return;
+    }
+
+    if (pathIsDirectory(source)) { Term.error(F("cp copies files only")); return; }
+
+    File input = LittleFS.open(source, "r");
+    File output = LittleFS.open(destination, "w");
+    bool success = input && output;
+    uint8_t buffer[128];
+
+    while (success && input.available()) {
+        size_t size = input.read(buffer, sizeof(buffer));
+        if (size == 0 || output.write(buffer, size) != size) success = false;
+        yield();
+    }
+
+    if (input) input.close();
+    if (output) output.close();
+
+    if (!success) {
+        removeUserPath(destination);
+        Term.error(F("copy failed (disk full?)"));
+    }
+}
+
+void commandRemove(const SerialCLIArgs& a, bool directoryOnly) {
+    bool recursive = cliHas(a, "r") || cliHas(a, "R");
+    String option = cliOption(a, "path");
+    int count = option.length() ? 1 : a.positionalCount;
+
+    if (count == 0) { Term.error(F("missing path")); return; }
+
+    for (int i = 0; i < count; i++) {
+        String path;
+
+        if (!resolveUserPath(option.length() ? option : a.positional[i], cliDirectory, path)) {
+            Term.error(F("invalid path (must be inside /user)"));
+            continue;
+        }
+
+        if (isProtectedPath(path)) { Term.error(F("protected system file or directory")); continue; }
+        if (!LittleFS.exists(path)) { Term.error(F("no such file or directory")); continue; }
+        if (isPathBusy(path)) { Term.error(F("file is in use")); continue; }
+
+        bool directory = pathIsDirectory(path);
+
+        if (directoryOnly) {
+            if (!directory) { Term.error(F("not a directory")); continue; }
+            Dir dir = LittleFS.openDir(path);
+            if (dir.next()) { Term.error(F("directory is not empty")); continue; }
+        } else if (directory && !recursive) {
+            Term.error(F("is a directory (use rm -r)"));
+            continue;
+        }
+
+        if (!removeUserPath(path)) Term.error(F("remove failed"));
+    }
+
+    if (!pathIsDirectory(cliDirectory)) cliDirectory = "/user";
+}
+
+void commandMakeDirectory(const SerialCLIArgs& a) {
+    String option = cliOption(a, "path");
+    int count = option.length() ? 1 : a.positionalCount;
+    if (count == 0) { Term.error(F("missing path")); return; }
+
+    for (int i = 0; i < count; i++) {
+        String path;
+
+        if (!resolveUserPath(option.length() ? option : a.positional[i], cliDirectory, path)) {
+            Term.error(F("invalid path (must be inside /user)"));
+        } else if (LittleFS.exists(path)) {
+            if (!cliHas(a, "p")) Term.error(F("already exists"));
+        } else if (!cliHas(a, "p") && !pathIsDirectory(getParentDirectory(path))) {
+            Term.error(F("no such directory (use mkdir -p)"));
+        } else if (!makeDirectories(path)) {
+            Term.error(F("mkdir failed"));
+        }
+    }
+}
+
+void commandTouch(const SerialCLIArgs& a) {
+    if (a.positionalCount == 0) { Term.error(F("missing file name")); return; }
+
+    for (int i = 0; i < a.positionalCount; i++) {
+        String path;
+
+        if (!resolveUserPath(a.positional[i], cliDirectory, path)) {
+            Term.error(F("invalid path (must be inside /user)"));
+            continue;
+        }
+
+        if (LittleFS.exists(path) || !checkWritablePath(path)) continue;
+
+        File file = LittleFS.open(path, "w");
+        if (file) file.close();
+        else Term.error(F("cannot create file"));
+    }
+}
+
+void commandWrite(const SerialCLIArgs& a) {
+    String path;
+    String content = cliOption(a, "text");
+
+    for (int i = 1; content.length() == 0 && i < a.positionalCount; i++) {
+        for (int j = i; j < a.positionalCount; j++) {
+            if (j > i) content += ' ';
+            content += a.positional[j];
+        }
+    }
+
+    String requested = cliOption(a, "path", a.positionalCount ? a.positional[0] : String(""));
+
+    if (requested.length() == 0 || content.length() == 0) { Term.error(F("usage: write file \"text\"")); return; }
+    if (!resolveUserPath(requested, cliDirectory, path)) { Term.error(F("invalid path (must be inside /user)")); return; }
+    if (!checkWritablePath(path)) return;
+
+    File file = LittleFS.open(path, "w");
+    if (!file) { Term.error(F("cannot create file")); return; }
+
+    size_t written = file.print(content);
+    file.close();
+    if (written != content.length()) Term.error(F("write failed"));
+}
+
+void commandInterfaces() {
+    Term.print(F("sta  "));
+    Term.print(getWifiStatusText());
+    Term.print(F("  ip "));
+    Term.print(getDeviceIP());
+    Term.print(F("  mac "));
+    Term.println(WiFi.macAddress());
+    Term.print(F("ap   "));
+
+    if (wifiApStarted) {
+        Term.print(wifiStorage.apSSID);
+        Term.print(F("  ip "));
+        Term.print(WiFi.softAPIP());
+        Term.print(F("  clients "));
+        Term.println(WiFi.softAPgetStationNum());
+    } else {
+        Term.println(F("OFF"));
+    }
+}
+
+void commandDate() {
+    time_t now = time(nullptr);
+    if (now <= 1700000000) { Term.error(F("clock not synchronized (needs WiFi)")); return; }
+
+    struct tm timeInfo;
+    localtime_r(&now, &timeInfo);
+    char text[32];
+    strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S %Z", &timeInfo);
+    Term.println(text);
+}
+
+void commandWifi(const SerialCLIArgs& a) {
+    String action = a.positionalCount ? a.positional[0] : String("status");
+    action.toLowerCase();
+
+    if (action == "status") {
+        Term.print(F("SSID: "));
+        Term.println(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("none"));
+        commandInterfaces();
+    } else if (action == "scan") {
+        if (wifiScanning) { Term.error(F("scan already running")); return; }
+        Term.println(F("Scanning..."));
+        int found = WiFi.scanNetworks();
+        if (found < 0) Term.error(F("scan failed"));
+
+        for (int i = 0; i < found; i++) {
+            Term.print(WiFi.SSID(i));
+            Term.print(F("  "));
+            Term.print(WiFi.RSSI(i));
+            Term.println(WiFi.encryptionType(i) == ENC_TYPE_NONE ? F(" dBm  OPEN") : F(" dBm  SECURED"));
+        }
+
+        WiFi.scanDelete();
+    } else if (action == "disconnect") {
+        wifiConnecting = false;
+        WiFi.disconnect();
+        Term.println(F("OK: disconnected"));
+    } else if (action == "connect") {
+        String ssid = cliOption(a, "ssid", a.positionalCount > 1 ? a.positional[1] : String(""));
+        String password = cliOption(a, "password", a.positionalCount > 2 ? a.positional[2] : String(""));
+
+        if (ssid.length() == 0) { Term.error(F("usage: wifi connect --ssid=\"name\" --password=\"pass\"")); return; }
+        beginWifiConnection(ssid, password);
+        Term.print(F("Connecting to "));
+        Term.println(ssid);
+    } else if (action == "ap") {
+        String sub = a.positionalCount > 1 ? a.positional[1] : String("status");
+        sub.toLowerCase();
+
+        if (sub == "start") {
+            startSelfHostedWiFi();
+            if (!wifiApStarted) Term.error(F("hotspot failed to start"));
+            else commandInterfaces();
+        } else if (sub == "stop") {
+            stopSelfHostedWiFi();
+            Term.println(F("OK: hotspot stopped"));
+        } else if (sub == "status") {
+            commandInterfaces();
+            Term.print(F("Auto fallback: "));
+            Term.println(wifiStorage.apAutoStart ? F("ON") : F("OFF"));
+        } else if (sub == "config") {
+            String ssid = cliOption(a, "ssid", String(wifiStorage.apSSID));
+            String password = cliOption(a, "password", String(wifiStorage.apPassword));
+            if (setHotspotCredentials(ssid, password)) Term.println(F("OK: hotspot settings saved"));
+            else Term.error(F("SSID 1-32 chars, password 8-63 chars"));
+        } else if (sub == "auto") {
+            String value = a.positionalCount > 2 ? a.positional[2] : String("");
+            value.toLowerCase();
+            if (value != "on" && value != "off") { Term.error(F("usage: wifi ap auto on|off")); return; }
+            wifiStorage.apAutoStart = value == "on";
+            saveWifiStorage();
+            Term.println(wifiStorage.apAutoStart ? F("OK: fallback ON") : F("OK: fallback OFF"));
+        } else {
+            Term.error(F("usage: wifi ap start|stop|status|config|auto"));
+        }
+
+        screenDirty = true;
+    } else {
+        Term.error(F("unknown wifi action; see help wifi"));
+    }
+}
+
+void commandUploader(const SerialCLIArgs& a) {
+    String action = a.positionalCount ? a.positional[0] : String("status");
+    action.toLowerCase();
+
+    if (action == "on") {
+        fileUploaderEnabled = true;
+        startWebServer();
+    } else if (action == "off") {
+        fileUploaderEnabled = false;
+    } else if (action == "path") {
+        String path;
+        String requested = cliOption(a, "dir", a.positionalCount > 1 ? a.positional[1] : String("/user/web"));
+
+        if (!resolveUserPath(requested, cliDirectory, path) || !pathIsDirectory(path)) {
+            Term.error(F("directory must exist inside /user"));
+            return;
+        }
+
+        uploadDestinationDirectory = path;
+    } else if (action != "status") {
+        Term.error(F("unknown uploader action; see help uploader"));
+        return;
+    }
+
+    Term.print(F("Uploader: "));
+    Term.println(fileUploaderEnabled ? F("ON") : F("OFF"));
+    Term.print(F("Default path: "));
+    Term.println(uploadDestinationDirectory);
+    screenDirty = true;
+}
+
+void executeCommand(const String& verb, const SerialCLIArgs& a, String tokens[], int count) {
+    String first = a.positionalCount ? a.positional[0] : String("");
+
+    if (verb == "help" || verb == "?" || verb == "man") printCLIHelp(first);
+    else if (verb == "ls" || verb == "dir") commandList(a);
+    else if (verb == "ll") {
+        SerialCLIArgs detailed = a;
+        if (detailed.optionCount < 16) detailed.names[detailed.optionCount++] = "l";
+        commandList(detailed);
+    }
+    else if (verb == "pwd") Term.println(cliDirectory);
+    else if (verb == "cd") {
+        String path;
+        if (!resolveUserPath(first.length() ? first : String("/user"), cliDirectory, path)) Term.error(F("invalid path (must be inside /user)"));
+        else if (!pathIsDirectory(path)) Term.error(F("no such directory"));
+        else cliDirectory = path;
+    }
+    else if (verb == "cat") commandCat(a);
+    else if (verb == "head") commandHeadTail(a, false);
+    else if (verb == "tail") commandHeadTail(a, true);
+    else if (verb == "grep") commandGrep(a);
+    else if (verb == "wc") commandWordCount(a);
+    else if (verb == "cp") commandCopyMove(a, false);
+    else if (verb == "mv") commandCopyMove(a, true);
+    else if (verb == "rm") commandRemove(a, false);
+    else if (verb == "rmdir") commandRemove(a, true);
+    else if (verb == "mkdir") commandMakeDirectory(a);
+    else if (verb == "touch") commandTouch(a);
+    else if (verb == "write") commandWrite(a);
+    else if (verb == "find" || verb == "du") {
+        String path, requested, pattern = "*";
+        bool find = verb == "find";
+
+        for (int i = 1; i < count; i++) {
+            if (find && tokens[i] == "-name" && i + 1 < count) pattern = tokens[++i];
+            else if (!tokens[i].startsWith("-")) requested = tokens[i];
+        }
+
+        if (!resolveUserPath(requested, cliDirectory, path) || !pathIsDirectory(path)) { Term.error(F("no such directory")); return; }
+        size_t total = walkTree(path, pattern, find, 0);
+        if (!find) { Term.print(formatBytes(total)); Term.print(F("  ")); Term.println(path); }
+    }
+    else if (verb == "echo") {
+        bool newline = !(count > 1 && tokens[1] == "-n");
+
+        for (int i = newline ? 1 : 2; i < count; i++) {
+            Term.print(tokens[i]);
+            if (i + 1 < count) Term.print(' ');
+        }
+
+        if (newline) Term.println();
+    }
+    else if (verb == "df") {
+        FSInfo info;
+        if (!LittleFS.info(info)) { Term.error(F("cannot read filesystem")); return; }
+        Term.print(F("Total "));
+        Term.print(formatBytes(info.totalBytes));
+        Term.print(F("  Used "));
+        Term.print(formatBytes(info.usedBytes));
+        Term.print(F("  Free "));
+        Term.println(formatBytes(info.totalBytes - info.usedBytes));
+    }
+    else if (verb == "free") {
+        Term.printf_P(PSTR("Heap free %u B, largest block %u B, fragmentation %u%%\r\n"),
+            (unsigned int)ESP.getFreeHeap(), (unsigned int)ESP.getMaxFreeBlockSize(), (unsigned int)ESP.getHeapFragmentation());
+    }
+    else if (verb == "uptime") Term.println(getUptime());
+    else if (verb == "date") commandDate();
+    else if (verb == "uname") {
+        Term.print(F(DEVICE_NAME " " FIRMWARE_VERSION " ESP8266 "));
+        Term.print(ESP.getCpuFreqMHz());
+        Term.println(F("MHz"));
+    }
+    else if (verb == "whoami") Term.println(F("user"));
+    else if (verb == "hostname") Term.println(WiFi.hostname());
+    else if (verb == "ifconfig" || verb == "ip") commandInterfaces();
+    else if (verb == "status") {
+        Term.print(F(DEVICE_NAME " " FIRMWARE_VERSION "  up "));
+        Term.println(getUptime());
+        commandInterfaces();
+        Term.print(F("Heap: "));
+        Term.println(ESP.getFreeHeap());
+    }
+    else if (verb == "ps") {
+        Term.print(F("script     "));
+        Term.println(scriptRunning ? scriptPath : String("-"));
+        Term.print(F("audio      "));
+        Term.println(audioPlaying ? audioCurrentName : String("-"));
+        Term.print(F("webserver  "));
+        Term.println(webServerEnabled ? F("ON") : F("OFF"));
+        Term.print(F("uploader   "));
+        Term.println(fileUploaderEnabled ? F("ON") : F("OFF"));
+        Term.print(F("hotspot    "));
+        Term.println(wifiApStarted ? F("ON") : F("OFF"));
+    }
+    else if (verb == "history") {
+        for (int i = 0; i < cliHistoryCount; i++) {
+            Term.print(i + 1);
+            Term.print(F("  "));
+            Term.println(cliHistory[i]);
+        }
+    }
+    else if (verb == "clear") {
+        Term.print(F("\x1b[2J\x1b[H"));
+    }
+    else if (verb == "beep") {
+        long frequency = a.positionalCount > 0 ? a.positional[0].toInt() : 1000;
+        long duration = a.positionalCount > 1 ? a.positional[1].toInt() : 200;
+
+        if (frequency < 50 || frequency > 5000 || duration < 1 || duration > 10000) {
+            Term.error(F("usage: beep [50-5000 Hz] [1-10000 ms]"));
+            return;
+        }
+
+        if (audioPlaying) stopAudioPlayback();
+        setPiezoFrequency(frequency);
+        beepUntil = millis() + duration;
+    }
+    else if (verb == "run" || verb.startsWith("./")) {
+        String path;
+        // Nazwa pliku z tokena, bo verb jest zamieniony na male litery.
+        if (!resolveUserPath(verb.startsWith("./") ? tokens[0] : first, cliDirectory, path)) {
+            Term.error(F("invalid path (must be inside /user)"));
+            return;
+        }
+
+        startScript(path);
+    }
+    else if (verb == "kill") {
+        if (!scriptRunning) Term.error(F("no program is running"));
+        else finishScript();
+    }
+    else if (verb == "reboot") {
+        Term.println(F("Rebooting..."));
+        if (serialPortStarted) Serial.flush();
+        // Chwila zwloki, zeby odpowiedz zdazyla dojsc do przegladarki.
+        rebootPending = true;
+        rebootAt = millis() + 500;
+    }
+    else if (verb == "ui") commandInterface(a);
+    else if (verb == "remote") commandRemote(a);
+    else if (verb == "wifi") commandWifi(a);
+    else if (verb == "uploader") commandUploader(a);
+    else Term.error(F("unknown command; type help"));
+}
+
+void runCommandLine(const String& line) {
+    // Na stercie, bo stos ESP8266 ma tylko 4 KB.
+    std::unique_ptr<String[]> tokens(new String[CLI_MAX_TOKENS]);
+    std::unique_ptr<SerialCLIArgs> args(new SerialCLIArgs());
+    String error;
+    String target;
+    int count = 0;
+
+    if (!tokenizeCLI(line, tokens.get(), count, error)) {
+        Term.print(F("ERR: "));
+        Term.println(error);
+        return;
+    }
+
+    if (count == 0) return;
+
+    for (int i = 0; i < count; i++) {
+        if (tokens[i][0] != '\x01') continue;
+
+        bool append = tokens[i].length() > 1;
+
+        if (i == 0 || i + 2 != count) { Term.error(F("usage: command > file")); return; }
+        if (!resolveUserPath(tokens[i + 1], cliDirectory, target)) { Term.error(F("invalid path (must be inside /user)")); return; }
+        if (!checkWritablePath(target)) return;
+
+        // "cat plik > plik" skasowaloby zawartosc przed odczytem.
+        for (int j = 1; j < i; j++) {
+            String source;
+            if (tokens[0] != "echo" && resolveUserPath(tokens[j], cliDirectory, source) && source == target) {
+                Term.error(F("input and output are the same file"));
+                return;
+            }
+        }
+
+        Term.redirect = LittleFS.open(target, append ? "a" : "w");
+        if (!Term.redirect) { Term.error(F("cannot create file")); return; }
+        Term.redirecting = true;
+        Term.redirectFailed = false;
+        count = i;
+        break;
+    }
+
+    String verb = tokens[0];
+    verb.toLowerCase();
+
+    if (parseCLIArgs(tokens.get(), count, 1, *args) || verb == "echo") {
+        executeCommand(verb, *args, tokens.get(), count);
+    } else {
+        Term.error(F("invalid arguments"));
+    }
+
+    if (Term.redirecting) {
+        Term.redirecting = false;
+        Term.redirect.close();
+        if (Term.redirectFailed) Term.error(F("write failed (disk full?)"));
+    }
+
+    if (inFileBrowser || inExecutables) screenDirty = true;
+}
+
+// --------------------------------------------------
+// C# PROGRAMS (.cs) - jezyk jest w minics.cpp
+// --------------------------------------------------
+
+// Laczy maszyne MiniCS z ekranem, portem szeregowym, przyciskami i buzzerem.
+class ProgramHost : public MiniCSHost {
+public:
+    int readSource() override {
+        if (position >= available) {
+            available = scriptFile.read(buffer, sizeof(buffer));
+            position = 0;
+            yield();
+            if (available <= 0) { available = 0; return -1; }
+        }
+        return buffer[position++];
+    }
+
+    bool rewindSource() override {
+        position = available = 0;
+        return scriptFile && scriptFile.seek(0, SeekSet);
+    }
+
+    void consoleWrite(const char* text, size_t length) override {
+        Term.capture = true;
+        Term.write((const uint8_t*)text, length);
+        Term.capture = false;
+    }
+
+    void serialWrite(const char* text, size_t length) override {
+        Serial.write((const uint8_t*)text, length);
+        serialTxBytes += length;
+    }
+
+    int serialAvailable() override { return (uint8_t)(inputEnd - inputStart); }
+
+    int serialRead() override {
+        if (inputStart == inputEnd) return -1;
+        return input[inputStart++ % sizeof(input)];
+    }
+
+    void pushInput(uint8_t c) {
+        if ((uint8_t)(inputEnd - inputStart) < sizeof(input)) input[inputEnd++ % sizeof(input)] = c;
+        else serialErrors++;
+    }
+
+    void clear() override { display.clearDisplay(); }
+    void show() override { display.display(); }
+    void setColor(int value) override { color = value == 0 ? SH110X_BLACK : value == 2 ? SH110X_INVERSE : SH110X_WHITE; }
+    void pixel(int x, int y) override { display.drawPixel(limit(x), limit(y), color); }
+    void line(int x1, int y1, int x2, int y2) override { display.drawLine(limit(x1), limit(y1), limit(x2), limit(y2), color); }
+
+    void rect(int x, int y, int w, int h, bool fill) override {
+        if (w <= 0 || h <= 0) return;
+        if (fill) display.fillRect(limit(x), limit(y), limit(w), limit(h), color);
+        else display.drawRect(limit(x), limit(y), limit(w), limit(h), color);
+    }
+
+    void circle(int x, int y, int r, bool fill) override {
+        if (r < 0) return;
+        if (r > 200) r = 200;
+        if (fill) display.fillCircle(limit(x), limit(y), r, color);
+        else display.drawCircle(limit(x), limit(y), r, color);
+    }
+
+    void text(int x, int y, const char* value, int size) override {
+        display.setTextSize(constrain(size, 1, 8));
+        display.setTextColor(color);
+        display.setCursor(limit(x), limit(y));
+        display.print(value);
+    }
+
+    void image(int x, int y, int w, int h, const uint8_t* bits) override {
+        display.drawBitmap(limit(x), limit(y), bits, w, h, color);
+    }
+
+    bool button(int index, bool pressed) override {
+        if (!pressed) return buttonState[index] == LOW;
+        bool result = presses & (1 << index);
+        presses &= ~(1 << index);
+        return result;
+    }
+
+    void captureInput(bool capture) override { inputCaptured = capture; }
+
+    void leaveTo(Screen screen) override {
+        leaving = true;
+        destination = screen;
+    }
+
+    void lockInterface(bool lock) override { locked = lock; }
+    bool interfaceLocked() override { return locked; }
+
+    void topBar(const char* title) override {
+        display.setTextWrap(false);
+        drawWifiTopBar(title);
+        display.setTextWrap(true);
+    }
+
+    void message(const char* value) override {
+        String shown = fitDisplayText(value, 19);
+        int width = shown.length() * 6 + 9;
+        int x = (128 - width) / 2;
+        display.fillRect(x, 22, width, 19, SH110X_BLACK);
+        display.drawRect(x, 22, width, 19, SH110X_WHITE);
+        display.setTextSize(1);
+        display.setTextColor(SH110X_WHITE);
+        display.setCursor(x + 5, 28);
+        display.print(shown.c_str());
+    }
+
+    void beep(int frequency, int duration) override {
+        if (audioPlaying) stopAudioPlayback();
+        bool audible = frequency >= 50 && frequency <= 5000 && duration > 0;
+        setPiezoFrequency(audible ? frequency : 0);
+        beepUntil = audible ? millis() + min(duration, 10000) : 0;
+    }
+
+    uint32_t now() override { return millis(); }
+    int32_t randomNumber(int32_t low, int32_t high) override { return random(low, high); }
+    size_t freeMemory() override { return ESP.getMaxFreeBlockSize(); }
+
+    void reset() {
+        color = SH110X_WHITE;
+        presses = 0;
+        inputCaptured = true;
+        locked = leaving = false;
+        inputStart = inputEnd = 0;
+    }
+
+    uint8_t presses = 0;
+    bool inputCaptured = true;      // Input.Use() / Input.Release()
+    bool locked = false;            // UI.Lock() / UI.Unlock()
+    bool leaving = false;           // UI.Home(), UI.Exit() itd.
+    Screen destination = SCREEN_EXIT;
+
+private:
+    // Ogromne wspolrzedne rysowalyby sie minutami i zawiesily uklad.
+    static int16_t limit(int value) { return constrain(value, -300, 300); }
+
+    uint8_t buffer[64];
+    int position = 0;
+    int available = 0;
+    uint16_t color = SH110X_WHITE;
+    uint8_t input[128];
+    uint8_t inputStart = 0;
+    uint8_t inputEnd = 0;
+};
+
+ProgramHost programHost;
+
+// Program rysuje sam (albo czeka z ostatnia klatka), wiec menu nie moze zamazac ekranu.
+bool programOwnsScreen() {
+    return programFrameHeld ||
+        (program && (program->modules() & (MiniCS::DISPLAY_OUT | MiniCS::IMAGES)));
+}
+
+bool programOwnsInput() {
+    return programOwnsScreen() || (program && (program->modules() & MiniCS::INPUT_KEYS));
+}
+
+bool programUsesSerial() {
+    return program && (program->modules() & MiniCS::SERIAL_PORT);
+}
+
+void failProgram() {
+    Term.capture = true;
+    Term.print(F("line "));
+    Term.print(program->errorLine());
+    Term.print(F(": "));
+    Term.println(program->error());
+    Term.capture = false;
+    finishScript();
+}
+
+void loadProgram() {
+    program = new (std::nothrow) MiniCS(programHost);
+
+    if (!program) {
+        Term.capture = true;
+        Term.error(F("out of memory"));
+        Term.capture = false;
+        finishScript();
+        return;
+    }
+
+    programHost.reset();
+    bool compiled = program->compile();
+    scriptFile.close();
+
+    if (!compiled) { failProgram(); return; }
+
+    if (programUsesSerial() && !serialPortStarted) {
+        Serial.begin(115200);
+        serialPortStarted = serialBorrowed = true;
+    }
+
+    if (programOwnsScreen()) {
+        display.clearDisplay();
+        display.display();
+    }
+}
+
+void updateProgram() {
+    unsigned long started = millis();
+    MiniCS::Status status;
+
+    // Krotkie porcje, zeby WiFi, WWW i przyciski dzialaly na biezaco.
+    do {
+        status = program->run(200);
+    } while (status == MiniCS::RUNNING && millis() - started < 8);
+
+    if (status == MiniCS::FAILED) failProgram();
+    else if (status == MiniCS::DONE) {
+        bool hold = programOwnsScreen() && !programHost.leaving;
+        if (hold) display.display();
+        finishScript();
+        programFrameHeld = hold;
+        if (programHost.leaving) openScreenAfterProgram();
+    }
+}
+
+void leaveProgramScreen() {
+    programFrameHeld = false;
+    execShowOutput = false;
+    screenDirty = true;
+}
+
+// Zamyka wszystko, co bylo otwarte pod programem, i pokazuje wybrane menu.
+void openScreenAfterProgram() {
+    leaveProgramScreen();
+    if (programHost.destination == MiniCSHost::SCREEN_EXIT) return;
+
+    closeAllScreens();
+
+    switch (programHost.destination) {
+        case MiniCSHost::SCREEN_GAMES: changeMenuLocation(GAMES); break;
+        case MiniCSHost::SCREEN_APPS: changeMenuLocation(APPS); break;
+        case MiniCSHost::SCREEN_SETTINGS: changeMenuLocation(SETTINGS); break;
+        default: changeMenuLocation(HOME); break;
+    }
+}
+
+// Czy uzytkownik chce zamknac program przyciskami.
+bool programExitRequested(bool leftPressed) {
+    unsigned long now = millis();
+    bool leftHeld = buttonState[3] == LOW;
+
+    // Awaryjne wyjscie z zablokowanego programu: LEWO + PRAWO przez 3 s.
+    if (programHost.locked) {
+        return leftHeld && buttonState[4] == LOW &&
+            now - pressStart[3] >= 3000 && now - pressStart[4] >= 3000;
+    }
+
+    // Program z "using Input" dostaje LEWO, dopoki nie odda go przez Input.Release().
+    if (program && (program->modules() & MiniCS::INPUT_KEYS) && programHost.inputCaptured) {
+        return leftHeld && now - pressStart[3] >= 1500;
+    }
+
+    return leftPressed;
+}
+
+void handleProgramButtons(bool okPressed, bool upPressed, bool downPressed, bool leftPressed, bool rightPressed) {
+    if (programFrameHeld) {
+        if (leftPressed || okPressed) leaveProgramScreen();
+        return;
+    }
+
+    if (programExitRequested(leftPressed)) {
+        finishScript();
+        leaveProgramScreen();
+        return;
+    }
+
+    if (okPressed) programHost.presses |= 1;
+    if (upPressed) programHost.presses |= 2;
+    if (downPressed) programHost.presses |= 4;
+    if (leftPressed) programHost.presses |= 8;
+    if (rightPressed) programHost.presses |= 16;
+}
+
+// --------------------------------------------------
+// RUNNING PROGRAMS
+// --------------------------------------------------
+
+bool startScript(const String& path) {
+    if (scriptRunning) { Term.error(F("a program is already running")); return false; }
+    if (!isProgramFile(path)) { Term.error(F("only .cs files can be run")); return false; }
+    if (pathIsDirectory(path)) { Term.error(F("is a directory")); return false; }
+
+    scriptFile = LittleFS.open(path, "r");
+    if (!scriptFile) { Term.error(F("no such file")); return false; }
+
+    scriptPath = path;
+    scriptRunning = true;
+    programFrameHeld = false;
+    Term.clearScreen();
+    return true;
+}
+
+void finishScript() {
+    if (!scriptRunning) return;
+
+    scriptRunning = false;
+    scriptFile.close();
+
+    if (program) {
+        delete program;
+        program = nullptr;
+        display.setTextSize(1);
+        display.setTextColor(SH110X_WHITE);
+        screenDirty = true;
+    }
+
+    if (serialBorrowed) {
+        Serial.flush();
+        Serial.end();
+        serialPortStarted = serialBorrowed = false;
+    }
+
+    if (beepUntil) {
+        setPiezoFrequency(0);
+        beepUntil = 0;
+    }
+
+    Term.screenChanged = true;
+    if (serialPortStarted) printPrompt();
+}
+
+// Program dziala porcjami, wiec przyciski, WiFi i WWW dalej dzialaja.
+void updateScript() {
+    if (scriptRunning) {
+        // Kompilacja dopiero tutaj, gdy stos petli jest prawie pusty.
+        if (!program) loadProgram();
+        else if (!uiLocked || !programOwnsInput()) updateProgram();     // gry czekaja na odblokowanie
+    }
+
+    if (Term.screenChanged && inExecutables && execShowOutput &&
+        millis() - execLastDraw >= 100) {
+        Term.screenChanged = false;
+        execLastDraw = millis();
+        screenDirty = true;
+    }
+}
+
+// --------------------------------------------------
+// UI CONTROL FROM THE TERMINAL
+// --------------------------------------------------
+
+void closeAllScreens() {
+    if (inAudioPlayer) stopAudioPlayback();
+    inGame = inCalculator = inFileBrowser = inFileUploader = inAudioPlayer = inClockApp = false;
+    inSerialPortApp = inSerialSettings = inWebServerSettings = inSystemInfo = inDebugWindow = false;
+    inExecutables = inHotspotSettings = inRemoteSettings = wifiScannerOpen = false;
+    hotspotEdit = HOTSPOT_EDIT_NONE;
+    screenDirty = true;
+}
+
+// Wysyla caly bufor. Sam display() wysyla tylko zmieniony fragment.
+void pushWholeFrame(const uint8_t* frame) {
+    display.clearDisplay();
+    memcpy(display.getBuffer(), frame, 128 * 64 / 8);
+    display.display();
+}
+
+// Blokada zyje tylko w RAM: znika po restarcie albo po "ui unlock".
+void lockUserInterface(const String& text) {
+    if (programFrameHeld) leaveProgramScreen();
+
+    uiLocked = false;       // ponowne "ui lock" moze zmienic napis
+    systemInfoPressActive = false;
+    screenDirty = true;
+
+    // Program C# rysuje w tym samym buforze, wiec jego obraz trzeba przechowac.
+    uint8_t* saved = (uint8_t*)malloc(128 * 64 / 8);
+    if (saved) memcpy(saved, display.getBuffer(), 128 * 64 / 8);
+
+    display.clearDisplay();
+    display.setTextColor(SH110X_WHITE);
+    drawCenteredText(fitDisplayText(text, 21).c_str(), 28, 1);
+    display.display();
+    uiLocked = true;
+
+    if (saved) {
+        memcpy(display.getBuffer(), saved, 128 * 64 / 8);
+        free(saved);
+    }
+}
+
+void unlockUserInterface() {
+    if (!uiLocked) return;
+    uiLocked = false;
+    screenDirty = true;
+
+    if (programOwnsScreen()) {
+        uint8_t* saved = (uint8_t*)malloc(128 * 64 / 8);
+        if (!saved) return;
+        memcpy(saved, display.getBuffer(), 128 * 64 / 8);
+        pushWholeFrame(saved);
+        free(saved);
+    }
+}
+
+bool openScreenByName(const String& name) {
+    const bool menu = name == "home" || name == "games" || name == "apps" || name == "settings";
+
+    if (!menu && name != "exec" && name != "files" && name != "uploader" && name != "audio" &&
+        name != "clock" && name != "hotspot" && name != "remote") return false;
+
+    finishScript();
+    programFrameHeld = false;
+    execShowOutput = false;
+    closeAllScreens();
+
+    if (menu) {
+        changeMenuLocation(name == "games" ? GAMES : name == "apps" ? APPS : name == "settings" ? SETTINGS : HOME);
+    } else if (name == "exec") {
+        changeMenuLocation(HOME);
+        openExecutables();
+    } else if (name == "hotspot" || name == "remote") {
+        changeMenuLocation(SETTINGS);
+        if (name == "hotspot") inHotspotSettings = true;
+        else inRemoteSettings = true;
+        hotspotSelected = 0;
+    } else {
+        changeMenuLocation(APPS);
+        if (name == "files") {
+            inFileBrowser = true;
+            fileBrowserPath = "/user";
+            fileBrowserSelected = fileBrowserScroll = 0;
+            fileBrowserShowingFile = fileBrowserDeleteConfirm = false;
+        } else if (name == "uploader") openFileUploader();
+        else if (name == "audio") openAudioPlayer();
+        else {
+            inClockApp = true;
+            lastClockDisplayedTime = 0;
+        }
+    }
+
+    return true;
+}
+
+void commandInterface(const SerialCLIArgs& a) {
+    String action = a.positionalCount ? a.positional[0] : String("status");
+    String value = a.positionalCount > 1 ? a.positional[1] : String("");
+    action.toLowerCase();
+
+    if (action == "status") {
+        Term.print(F("Buttons and screen: "));
+        Term.println(uiLocked ? F("LOCKED") : F("unlocked"));
+    } else if (action == "lock") {
+        lockUserInterface(value.length() ? value : String("Remotely Blocked"));
+        Term.println(F("OK: locked until 'ui unlock' or reboot"));
+    } else if (action == "unlock") {
+        unlockUserInterface();
+        Term.println(F("OK: unlocked"));
+    } else if (action == "press") {
+        static const char* const names[] = {"ok", "up", "down", "left", "right"};
+        long duration = a.positionalCount > 2 ? a.positional[2].toInt() : 100;
+        value.toLowerCase();
+
+        if (uiLocked) { Term.error(F("ui is locked; use ui unlock first")); return; }
+        if (duration < 50 || duration > 10000) { Term.error(F("press time is 50-10000 ms")); return; }
+
+        for (int i = 0; i < 5; i++) {
+            if (value == names[i]) {
+                remotePressUntil[i] = millis() + duration;
+                remotePressActive[i] = true;
+                return;
+            }
+        }
+        Term.error(F("usage: ui press ok|up|down|left|right [ms]"));
+    } else {
+        String target = action == "open" ? value : action;
+        target.toLowerCase();
+        if (openScreenByName(target)) Term.println(F("OK"));
+        else Term.error(F("unknown ui command; see help ui"));
+    }
+}
+
+// --------------------------------------------------
+// REMOTE TERMINAL (http://<ip>/terminal)
+// --------------------------------------------------
+
+#define REMOTE_IDLE_TIMEOUT 900000UL
+#define REMOTE_MIN_PASSWORD 6
+
+// Plik lezy poza /user, wiec nie widac go w terminalu ani na stronie WWW.
+void saveRemoteSettings() {
+    File file = LittleFS.open("/remote.cfg", "w");
+    if (!file) return;
+    file.println(remoteEnabled ? "1" : "0");
+    file.println(remotePassword);
+    file.close();
+}
+
+void loadRemoteSettings() {
+    File file = LittleFS.open("/remote.cfg", "r");
+    if (!file) return;
+
+    String line;
+    readTextLine(file, line, 4);
+    remoteEnabled = line == "1";
+    readTextLine(file, remotePassword, 63);
+    file.close();
+
+    if (remotePassword.length() < REMOTE_MIN_PASSWORD) remoteEnabled = false;
+}
+
+void endRemoteSession() {
+    remoteToken = "";
+    Term.logging = false;
+    Term.log = "";
+}
+
+bool setRemotePassword(const String& password) {
+    if (password.length() < REMOTE_MIN_PASSWORD || password.length() > 63) return false;
+    remotePassword = password;
+    endRemoteSession();
+    saveRemoteSettings();
+    return true;
+}
+
+bool setRemoteEnabled(bool enabled) {
+    if (enabled && remotePassword.length() < REMOTE_MIN_PASSWORD) return false;
+    remoteEnabled = enabled;
+    remoteServerStarted = false;
+    if (!enabled) endRemoteSession();
+    saveRemoteSettings();
+    screenDirty = true;
+    return true;
+}
+
+void commandRemote(const SerialCLIArgs& a) {
+    String action = a.positionalCount ? a.positional[0] : String("status");
+    action.toLowerCase();
+
+    if (action == "password") {
+        if (!setRemotePassword(a.positionalCount > 1 ? a.positional[1] : String(""))) {
+            Term.error(F("usage: remote password \"6-63 chars\""));
+            return;
+        }
+        Term.println(F("OK: password saved"));
+        return;
+    }
+
+    if (action == "on") {
+        if (!setRemoteEnabled(true)) { Term.error(F("set a password first: remote password \"...\"")); return; }
+    } else if (action == "off") setRemoteEnabled(false);
+    else if (action != "status") { Term.error(F("usage: remote on|off|status|password")); return; }
+
+    Term.print(F("Remote terminal: "));
+    Term.println(remoteEnabled ? F("ON") : F("OFF"));
+    if (!remoteEnabled) return;
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Term.print(F("http://"));
+        Term.print(WiFi.localIP().toString());
+        Term.println(F("/terminal"));
+    }
+    if (wifiApStarted) {
+        Term.print(F("http://"));
+        Term.print(WiFi.softAPIP().toString());
+        Term.println(F("/terminal  (hotspot)"));
+    }
+}
+
+void updateRemote() {
+    if (rebootPending && (long)(millis() - rebootAt) >= 0) ESP.restart();
+
+    // Serwer startuje raz; reczne STOP w ustawieniach Web Server jest respektowane.
+    if (remoteEnabled && !remoteServerStarted && (WiFi.status() == WL_CONNECTED || wifiApStarted)) {
+        startWebServer();
+        remoteServerStarted = true;
+    }
+
+    if (remoteToken.length() && millis() - remoteLastSeen >= REMOTE_IDLE_TIMEOUT) endRemoteSession();
+}
+
+bool remoteAuthorized() {
+    return remoteEnabled && remoteToken.length() == 32 &&
+        server.header("Cookie").indexOf("shitbox=" + remoteToken) >= 0;
+}
+
+const char REMOTE_STYLE[] PROGMEM =
+    "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'><title>SHITBOX terminal</title><style>"
+    "body{font:15px monospace;background:#111;color:#ddd;margin:0;padding:10px;height:100vh;box-sizing:border-box;display:flex;flex-direction:column}"
+    "pre{flex:1;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-word}"
+    "input,button{font:16px monospace;background:#222;color:#eee;border:1px solid #555;padding:8px}"
+    "form{display:flex;gap:6px;margin-top:8px}form input{flex:1;min-width:0}#b{margin-top:8px}#b button{margin:0 4px 4px 0}"
+    "</style></head><body>";
+
+const char REMOTE_LOGIN[] PROGMEM =
+    "<h3>SHITBOX terminal</h3><form style='flex:none' method='POST' action='/terminal/login'>"
+    "<input type='password' name='password' placeholder='Password' autofocus required><button>Log in</button></form>";
+
+const char REMOTE_PAGE[] PROGMEM =
+    "<pre id='o'></pre><div id='b'></div><form id='f'><input id='c' autocomplete='off' autocapitalize='off' spellcheck='false' autofocus><button>Run</button></form>"
+    "<script>"
+    "const o=document.getElementById('o'),c=document.getElementById('c'),H=[];let h=0,d='/user',busy=0;"
+    "function put(t){const i=t.lastIndexOf('\\x1b[2J');if(i>=0){o.textContent='';t=t.slice(i+4).replace('\\x1b[H','')}"
+    "o.textContent=(o.textContent+t.replace(/\\r/g,'')).slice(-30000);o.scrollTop=o.scrollHeight}"
+    "async function call(u,b){const r=await fetch(u,{method:'POST',body:new URLSearchParams(b)});"
+    "if(r.status==401){location.reload();return ''}return r.text()}"
+    "async function run(x){if(busy)return;busy=1;put('shitbox:'+d+'$ '+x+'\\n');try{const t=await call('/terminal/run',{cmd:x}),i=t.lastIndexOf('\\x1e');"
+    "if(i>=0){d=t.slice(i+1);put(t.slice(0,i))}else put(t)}catch(e){put('connection lost\\n')}busy=0}"
+    "document.getElementById('f').onsubmit=e=>{e.preventDefault();const x=c.value.trim();if(!x||busy)return;c.value='';H.push(x);h=H.length;run(x)};"
+    "c.onkeydown=e=>{if(e.key=='ArrowUp'&&h>0){c.value=H[--h];e.preventDefault()}else if(e.key=='ArrowDown'&&h<H.length){c.value=H[++h]||'';e.preventDefault()}};"
+    "for(const [n,x] of [['Up','ui press up'],['Down','ui press down'],['Left','ui press left'],['Right','ui press right'],['OK','ui press ok'],['Home','ui home'],['Lock','ui lock'],['Unlock','ui unlock']])"
+    "{const b=document.createElement('button');b.textContent=n;b.onclick=()=>run(x);document.getElementById('b').append(b)}"
+    "const q=document.createElement('button');q.textContent='Log out';q.onclick=async()=>{await call('/terminal/logout',{});location.reload()};document.getElementById('b').append(q);"
+    "setInterval(async()=>{if(busy)return;try{const t=await call('/terminal/poll',{});if(t)put(t)}catch(e){}},2000);"
+    "put('Type help\\n');"
+    "</script></body></html>";
+
+void sendRemoteLogin(int code, const char* message) {
+    server.sendHeader("Cache-Control", "no-store");
+    server.chunkedResponseModeStart(code, "text/html; charset=utf-8");
+    server.sendContent_P(REMOTE_STYLE);
+    server.sendContent_P(REMOTE_LOGIN);
+    if (message[0]) server.sendContent(message);
+    server.sendContent("</body></html>");
+    server.chunkedResponseFinalize();
+}
+
+void handleRemotePage() {
+    if (!remoteEnabled) { server.send(403, "text/plain", "Remote terminal is disabled"); return; }
+    if (!remoteAuthorized()) { sendRemoteLogin(200, ""); return; }
+
+    server.sendHeader("Cache-Control", "no-store");
+    server.chunkedResponseModeStart(200, "text/html; charset=utf-8");
+    server.sendContent_P(REMOTE_STYLE);
+    server.sendContent_P(REMOTE_PAGE);
+    server.chunkedResponseFinalize();
+}
+
+void handleRemoteLogin() {
+    if (!remoteEnabled) { server.send(403, "text/plain", "Remote terminal is disabled"); return; }
+
+    if (remoteFailures >= 5) {
+        if (millis() - remoteLastFailure < 30000) {
+            sendRemoteLogin(429, "<p>Too many attempts. Wait 30 seconds.</p>");
+            return;
+        }
+        remoteFailures = 0;
+    }
+
+    if (server.arg("password") != remotePassword) {
+        remoteFailures++;
+        remoteLastFailure = millis();
+        sendRemoteLogin(401, "<p>Wrong password.</p>");
+        return;
+    }
+
+    char token[33];
+    for (int i = 0; i < 4; i++) snprintf(token + i * 8, 9, "%08x", (unsigned int)ESP.random());
+
+    remoteToken = token;
+    remoteFailures = 0;
+    remoteLastSeen = millis();
+    Term.log = "";
+    Term.logging = true;
+
+    server.sendHeader("Set-Cookie", "shitbox=" + remoteToken + "; Path=/terminal; HttpOnly; SameSite=Strict");
+    server.sendHeader("Location", "/terminal");
+    server.send(303, "text/plain", "");
+}
+
+void handleRemoteLogout() {
+    if (remoteAuthorized()) endRemoteSession();
+    server.send(200, "text/plain", "");
+}
+
+// Tekst, ktory program wypisal pomiedzy poleceniami.
+void handleRemotePoll() {
+    if (!remoteAuthorized()) { server.send(401, "text/plain", ""); return; }
+    server.send(200, "text/plain; charset=utf-8", Term.log);
+    Term.log = "";
+}
+
+void handleRemoteRun() {
+    if (!remoteAuthorized()) { server.send(401, "text/plain", ""); return; }
+    remoteLastSeen = millis();
+
+    String command = server.arg("cmd");
+    command.trim();
+
+    if (command.length() > CLI_LINE_MAX) { server.send(400, "text/plain", "ERR: command is too long\n"); return; }
+    for (unsigned int i = 0; i < command.length(); i++) {
+        if ((uint8_t)command[i] < 32) command.setCharAt(i, ' ');
+    }
+
+    rememberCommand(command);
+    cliHistoryCursor = cliHistoryCount;
+
+    server.sendHeader("Cache-Control", "no-store");
+    server.chunkedResponseModeStart(200, "text/plain; charset=utf-8");
+    if (Term.log.length()) server.sendContent(Term.log);
+    Term.log = "";
+
+    // Wynik idzie do przegladarki na biezaco, bez trzymania calosci w pamieci.
+    Term.remote = true;
+    runCommandLine(command);
+    Term.remote = false;
+    Term.flushRemote();
+
+    server.sendContent("\x1e" + cliDirectory);
+    server.chunkedResponseFinalize();
+}
+
+// --------------------------------------------------
+// SERIAL TERMINAL INPUT
+// --------------------------------------------------
+
+void rememberCommand(const String& line) {
+    // Hasla nie trafiaja do historii.
+    if (line.length() == 0 || line.indexOf("wifi") >= 0 || line.indexOf("password") >= 0) return;
+    if (cliHistoryCount > 0 && cliHistory[cliHistoryCount - 1] == line) return;
+
+    if (cliHistoryCount == CLI_HISTORY_SIZE) {
+        for (int i = 1; i < CLI_HISTORY_SIZE; i++) cliHistory[i - 1] = cliHistory[i];
+        cliHistoryCount--;
+    }
+
+    cliHistory[cliHistoryCount++] = line;
+}
+
+void recallHistory(int step) {
+    int target = cliHistoryCursor + step;
+    if (target < 0 || target > cliHistoryCount) return;
+
+    for (unsigned int i = 0; i < serialLineBuffer.length(); i++) Term.print(F("\b \b"));
+
+    cliHistoryCursor = target;
+    serialLineBuffer = target < cliHistoryCount ? cliHistory[target] : String("");
+    Term.print(serialLineBuffer);
+}
+
 void updateSerialPort() {
+    static bool lastWasReturn = false;
+    static uint8_t escapeState = 0;
+
+    if (programUsesSerial()) {
+        while (Serial.available() > 0) {
+            int c = Serial.read();
+            serialRxBytes++;
+            if (c == 3) { finishScript(); return; }   // Ctrl+C
+            programHost.pushInput(c);
+        }
+        return;
+    }
+
     if (!serialPortEnabled || !serialPortStarted) {
         return;
     }
@@ -521,15 +2363,47 @@ void updateSerialPort() {
         serialRxBytes++;
         serialLastActivity = millis();
 
-        if (c == '\r') {
+        // CR, LF i CRLF koncza linie dokladnie raz.
+        bool skipLineFeed = c == '\n' && lastWasReturn;
+        lastWasReturn = c == '\r';
+        if (skipLineFeed) continue;
+
+        // Strzalki w terminalu: ESC [ A / ESC [ B
+        if (c == 27) { escapeState = 1; continue; }
+        if (escapeState == 1) { escapeState = c == '[' ? 2 : 0; continue; }
+        if (escapeState == 2) {
+            if (c >= '@' && c <= '~') {
+                escapeState = 0;
+                if (c == 'A') recallHistory(-1);
+                else if (c == 'B') recallHistory(1);
+            }
             continue;
         }
 
-        if (c == '\n') {
-            appendSerialDisplayLine(serialLineBuffer);
-            processSerialCommand(serialLineBuffer);
+        if (c == 3) {
+            Term.println(F("^C"));
             serialLineBuffer = "";
+            if (scriptRunning) finishScript();
+            else printPrompt();
+            continue;
+        }
+
+        if (c == '\n' || c == '\r') {
+            String line = serialLineBuffer;
+            serialLineBuffer = "";
+            line.trim();
+
+            Term.println();
+            appendSerialDisplayLine(line);
+            rememberCommand(line);
+            cliHistoryCursor = cliHistoryCount;
             serialRxLines++;
+
+            bool wasRunning = scriptRunning;
+            runCommandLine(line);
+            // Po zakonczeniu skryptu znak zachety wypisuje finishScript().
+            if (!scriptRunning && !wasRunning) printPrompt();
+
             if (inSerialPortApp) screenDirty = true;
             continue;
         }
@@ -537,14 +2411,16 @@ void updateSerialPort() {
         if (c == '\b' || c == 127) {
             if (serialLineBuffer.length() > 0) {
                 serialLineBuffer.remove(serialLineBuffer.length() - 1);
+                Term.print(F("\b \b"));
             }
 
             continue;
         }
 
         if ((uint8_t)c >= 32 && (uint8_t)c <= 126) {
-            if (serialLineBuffer.length() < 180) {
+            if (serialLineBuffer.length() < CLI_LINE_MAX) {
                 serialLineBuffer += c;
+                Term.write((uint8_t)c);
             } else {
                 serialErrors++;
             }
@@ -645,6 +2521,7 @@ String getDeviceIP() {
 
 String getWebAddress() {
     if (WiFi.status() != WL_CONNECTED) {
+        if (wifiApStarted) return "http://" + WiFi.softAPIP().toString() + "/";
         return "WiFi not connected";
     }
 
@@ -731,6 +2608,12 @@ void changeMenuLocation(MenuLocation newLocation) {
 bool buttonTriggered(int index, bool autoRepeat = false) {
     bool reading = digitalRead(buttons[index]);
     unsigned long now = millis();
+
+    // "ui press" dziala tak samo jak prawdziwy przycisk.
+    if (remotePressActive[index]) {
+        if ((long)(now - remotePressUntil[index]) < 0) reading = LOW;
+        else remotePressActive[index] = false;
+    }
 
     if (reading != lastReading[index]) {
         lastDebounce[index] = now;
@@ -1402,7 +3285,7 @@ void handleWebRequest() {
 String getUploaderHTML() {
     String page;
 
-    page.reserve(2200);
+    page.reserve(3200);
 
     page += F(
         "<!DOCTYPE html>"
@@ -1425,11 +3308,16 @@ String getUploaderHTML() {
         "<p>Upload files to the device.</p>"
         "<p>Choose the destination directory. Uploads are stored in the selected folder.</p>"
         "<p>AFF format: one <code>frequency,duration</code> pair per line.</p>"
+        "<p>Executables: <code>.cs</code> small C# programs. Only .cs files are accepted in /user/exec.</p>"
         "<p>Files with the same name will be overwritten.</p>"
         "<form id='uploadForm' method='POST' action='/upload' enctype='multipart/form-data' onsubmit=\"this.action='/upload?path='+encodeURIComponent(document.getElementById('dest').value)\">"
         "<fieldset>"
         "<legend>Destination</legend>"
         "<input id='dest' name='path' value='/user/web' required>"
+        "<br>"
+        "<button type='button' onclick=\"pick('/user/web')\">Website</button> "
+        "<button type='button' onclick=\"pick('/user/audio')\">Audio</button> "
+        "<button type='button' onclick=\"pick('/user/exec')\">Executables</button> "
         "<button type='button' onclick='browse()'>Browse folders</button>"
         "<div id='folders'></div>"
         "<legend>Select files</legend>"
@@ -1439,7 +3327,7 @@ String getUploaderHTML() {
         "</fieldset>"
         "</form>"
         "<p><a href='/'>Device website</a></p>"
-        "<script>async function browse(){let p=document.getElementById('dest').value||'/user';let r=await fetch('/upload/dirs?path='+encodeURIComponent(p));document.getElementById('folders').innerHTML=await r.text();}</script>"
+        "<script>function pick(p){document.getElementById('dest').value=p;}async function browse(){let p=document.getElementById('dest').value||'/user';let r=await fetch('/upload/dirs?path='+encodeURIComponent(p));document.getElementById('folders').innerHTML=await r.text();}</script>"
         "</body>"
         "</html>"
     );
@@ -1490,7 +3378,9 @@ void handleUploadData() {
     }
 
     if (upload.status == UPLOAD_FILE_START) {
-        if (uploadCount == 0) {
+        if (!uploadSessionActive) {
+            uploadSessionActive = true;
+            uploadCount = 0;
             uploadFailed = false;
             uploadErrorMessage = "";
         }
@@ -1520,17 +3410,33 @@ void handleUploadData() {
             return;
         }
 
-        String lowerFilename = filename;
-        lowerFilename.toLowerCase();
+        if (filename.length() > FS_MAX_NAME) {
+            uploadFailed = true;
+            uploadErrorMessage = "Filename too long (max 31 characters)";
+            return;
+        }
 
         String destinationDirectory;
         String requestedDirectory = server.arg("path");
-        if (!normalizeUserPath(requestedDirectory.length() ? requestedDirectory : uploadDestinationDirectory, destinationDirectory) || !LittleFS.exists(destinationDirectory)) {
+        if (!normalizeUserPath(requestedDirectory.length() ? requestedDirectory : uploadDestinationDirectory, destinationDirectory) || !pathIsDirectory(destinationDirectory)) {
             uploadFailed = true;
             uploadErrorMessage = "Invalid destination directory";
             return;
         }
         String destination = destinationDirectory + "/" + filename;
+
+        if ((destinationDirectory == "/user/exec" || destinationDirectory.startsWith("/user/exec/")) &&
+            !isProgramFile(filename)) {
+            uploadFailed = true;
+            uploadErrorMessage = "Only .cs files can be uploaded to /user/exec";
+            return;
+        }
+
+        if (isProtectedPath(destination) || isPathBusy(destination) || pathIsDirectory(destination)) {
+            uploadFailed = true;
+            uploadErrorMessage = "This file is protected or in use";
+            return;
+        }
 
         if (uploadFile) {
             uploadFile.close();
@@ -1558,6 +3464,7 @@ void handleUploadData() {
         if (uploadFile) {
             uploadFile.close();
             uploadCount++;
+            if (inExecutables || inFileBrowser) screenDirty = true;
         }
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         if (uploadFile) {
@@ -1566,10 +3473,13 @@ void handleUploadData() {
 
         uploadFailed = true;
         uploadErrorMessage = "Upload aborted";
+        uploadSessionActive = false;
     }
 }
 
 void handleUploadComplete() {
+    uploadSessionActive = false;
+
     if (uploadFile) {
         uploadFile.close();
     }
@@ -1648,6 +3558,13 @@ void registerWebRoutes() {
         handleUploadData
     );
 
+    server.collectHeaders("Cookie");
+    server.on("/terminal", HTTP_GET, handleRemotePage);
+    server.on("/terminal/login", HTTP_POST, handleRemoteLogin);
+    server.on("/terminal/logout", HTTP_POST, handleRemoteLogout);
+    server.on("/terminal/poll", HTTP_POST, handleRemotePoll);
+    server.on("/terminal/run", HTTP_POST, handleRemoteRun);
+
     server.onNotFound(handleWebRequest);
 
     webServerRoutesRegistered = true;
@@ -1700,7 +3617,7 @@ void drawWebServerSettings() {
 
     display.setCursor(3, 50);
 
-    if (WiFi.status() == WL_CONNECTED) {
+    if (WiFi.status() == WL_CONNECTED || wifiApStarted) {
         String address = getWebAddress();
 
         if (address.length() > 21) {
@@ -1720,32 +3637,18 @@ void drawWebServerSettings() {
 // --------------------------------------------------
 
 void ensureUserDirectories() {
-    if (!LittleFS.exists("/user")) {
-        LittleFS.mkdir("/user");
-    }
+    for (const char* directory : SYSTEM_DIRS) {
+        makeDirectories(directory);
 
-    if (!LittleFS.exists("/user/web")) {
-        LittleFS.mkdir("/user/web");
-    }
+        // .keep chroni pusty folder przed skasowaniem przez LittleFS.
+        String keep = String(directory) + "/.keep";
 
-    if (!LittleFS.exists("/user/audio")) {
-        LittleFS.mkdir("/user/audio");
-    }
-
-    if (!LittleFS.exists("/user/audio/.keep")) {
-        File audioKeep = LittleFS.open("/user/audio/.keep", "w");
-        if (audioKeep) {
-            audioKeep.println("SHITBOX AFF audio directory");
-            audioKeep.close();
-        }
-    }
-
-    if (!LittleFS.exists("/user/web/.keep")) {
-        File file = LittleFS.open("/user/web/.keep", "w");
-
-        if (file) {
-            file.println("SHITBOX user web directory");
-            file.close();
+        if (!LittleFS.exists(keep)) {
+            File file = LittleFS.open(keep, "w");
+            if (file) {
+                file.println("SHITBOX system directory");
+                file.close();
+            }
         }
     }
 }
@@ -1867,17 +3770,7 @@ String fitDisplayText(String value, uint8_t maxCharacters) {
 }
 
 bool isDeletableUserFile(const String& path) {
-    if (path.startsWith("/user/web/")) {
-        return true;
-    }
-
-    if (path.startsWith("/user/audio/")) {
-        String lowerPath = path;
-        lowerPath.toLowerCase();
-        return lowerPath.endsWith(".aff");
-    }
-
-    return false;
+    return path.startsWith("/user/") && !isProtectedPath(path) && !isPathBusy(path);
 }
 
 void drawFileBrowser() {
@@ -2149,6 +4042,7 @@ bool playNextAffNote() {
 
 void startAudioPlayback(const String& filename) {
     stopAudioPlayback();
+    beepUntil = 0;
     audioFile = LittleFS.open("/user/audio/" + filename, "r");
     if (!audioFile) {
         audioCurrentName = "Open failed";
@@ -2169,6 +4063,11 @@ void updateAudioPlayer() {
         audioNoteEnd = 0;
         playNextAffNote();
         screenDirty = true;
+    }
+
+    if (beepUntil && (long)(millis() - beepUntil) >= 0) {
+        setPiezoFrequency(0);
+        beepUntil = 0;
     }
 
     if (piezoTestActive && millis() >= piezoTestNext) {
@@ -2261,6 +4160,325 @@ void drawClockApp() {
     display.display();
 }
 
+// --------------------------------------------------
+// EXECUTABLES
+// --------------------------------------------------
+
+int getScriptCount() {
+    Dir dir = LittleFS.openDir("/user/exec");
+    int count = 0;
+
+    while (dir.next()) {
+        if (!dir.isDirectory() && isProgramFile(dir.fileName())) count++;
+    }
+
+    return count;
+}
+
+String getScriptName(int index) {
+    Dir dir = LittleFS.openDir("/user/exec");
+
+    while (dir.next()) {
+        if (dir.isDirectory() || !isProgramFile(dir.fileName())) continue;
+        if (index-- == 0) return dir.fileName();
+    }
+
+    return "";
+}
+
+void openExecutables() {
+    inExecutables = true;
+    execShowOutput = scriptRunning;
+    execSelected = 0;
+    execScroll = 0;
+    screenDirty = true;
+}
+
+void drawExecutables() {
+    display.clearDisplay();
+    display.setTextSize(1);
+
+    if (execShowOutput) {
+        String name = scriptPath.substring(scriptPath.lastIndexOf('/') + 1);
+        drawWifiTopBar(fitDisplayText(name, 20).c_str());
+        display.setTextColor(SH110X_WHITE);
+
+        for (int i = 0; i < 4; i++) {
+            display.setCursor(1, 14 + i * 10);
+            display.print(Term.lines[i]);
+        }
+
+        display.setCursor(3, 56);
+        display.print(scriptRunning ? "LEFT: Stop" : "Done  LEFT: Back");
+        display.display();
+        return;
+    }
+
+    drawWifiTopBar("Executables");
+    display.setTextColor(SH110X_WHITE);
+
+    int count = getScriptCount();
+
+    if (count == 0) {
+        display.setCursor(3, 22);
+        display.print("No .cs files");
+        display.setCursor(3, 34);
+        display.print("Upload to user/exec/");
+    }
+
+    execSelected = constrain(execSelected, 0, max(0, count - 1));
+    if (execSelected < execScroll) execScroll = execSelected;
+    if (execSelected >= execScroll + 4) execScroll = execSelected - 3;
+
+    for (int i = 0; i < 4 && execScroll + i < count; i++) {
+        int index = execScroll + i;
+        display.setCursor(3, 14 + i * 10);
+        display.print(index == execSelected ? "> " : "  ");
+        display.print(fitDisplayText(getScriptName(index), 18));
+    }
+
+    display.setCursor(3, 56);
+    display.print("OK: Run  LEFT: Exit");
+    display.display();
+}
+
+void handleExecutables(bool okPressed, bool upPressed, bool downPressed, bool leftPressed) {
+    if (execShowOutput) {
+        if (scriptRunning) {
+            if (programExitRequested(leftPressed)) finishScript();
+        } else if (leftPressed) {
+            execShowOutput = false;
+            screenDirty = true;
+        }
+        return;
+    }
+
+    if (leftPressed) {
+        inExecutables = false;
+        screenDirty = true;
+        return;
+    }
+
+    if (upPressed && execSelected > 0) { execSelected--; screenDirty = true; }
+    if (downPressed) { execSelected++; screenDirty = true; }
+
+    if (okPressed) {
+        String name = getScriptName(execSelected);
+
+        if (name.length()) {
+            // Skrypt uruchomiony wczesniej z terminala: pokaz go zamiast startowac drugi.
+            if (!scriptRunning) startScript("/user/exec/" + name);
+            execShowOutput = true;
+            screenDirty = true;
+        }
+    }
+}
+
+// --------------------------------------------------
+// HOTSPOT SETTINGS
+// --------------------------------------------------
+
+// Wspolny edytor tekstu dla hotspotu i hasla zdalnego terminala.
+void drawTextEditor() {
+    display.clearDisplay();
+    display.setTextSize(1);
+
+    bool editingSSID = hotspotEdit == HOTSPOT_EDIT_SSID;
+    bool editingRemote = hotspotEdit == HOTSPOT_EDIT_REMOTE;
+    drawWifiTopBar(editingSSID ? "Hotspot name" : editingRemote ? "Remote password" : "Hotspot password");
+    display.setTextColor(SH110X_WHITE);
+
+    String shown = hotspotInput;
+    if (shown.length() > 20) shown = shown.substring(shown.length() - 20);
+    display.setCursor(2, 16);
+    display.print(shown);
+    display.print('_');
+
+    display.setCursor(2, 30);
+    display.print("Char: ");
+    if (hotspotChar == 95) display.print("DONE");
+    else if (hotspotChar == 0) display.print("<SP>");
+    else display.write((char)(hotspotChar + 32));
+
+    if (hotspotInputError) {
+        display.setCursor(66, 30);
+        display.print(editingSSID ? "Empty!" : editingRemote ? "Min 6!" : "Min 8!");
+    }
+
+    display.setCursor(2, 46);
+    display.print("UP/DN:Char  OK:Add");
+    display.setCursor(2, 56);
+    display.print("R:Delete  L:Cancel");
+    display.display();
+}
+
+void drawHotspotSettings() {
+    if (hotspotEdit != HOTSPOT_EDIT_NONE) { drawTextEditor(); return; }
+
+    display.clearDisplay();
+    display.setTextSize(1);
+
+    drawWifiTopBar("Hotspot");
+    display.setTextColor(SH110X_WHITE);
+
+    String rows[] = {
+        String("Hotspot: ") + (wifiApStarted ? "[ ON ]" : "[ OFF ]"),
+        String("Auto: ") + (wifiStorage.apAutoStart ? "[ ON ]" : "[ OFF ]"),
+        String("Name: ") + fitDisplayText(wifiStorage.apSSID, 12),
+        String("Pass: ") + fitDisplayText(wifiStorage.apPassword, 12)
+    };
+
+    for (int i = 0; i < 4; i++) {
+        display.setCursor(3, 14 + i * 10);
+        display.print(i == hotspotSelected ? "> " : "  ");
+        display.print(rows[i]);
+    }
+
+    display.setCursor(3, 56);
+
+    if (wifiApStarted) {
+        display.print(WiFi.softAPIP().toString());
+        display.print("  Dev:");
+        display.print(hotspotClients);
+    } else {
+        display.print("OK:Change  L:Back");
+    }
+
+    display.display();
+}
+
+void handleTextEditor(bool okPressed, bool upPressed, bool downPressed, bool leftPressed, bool rightPressed) {
+    if (upPressed) hotspotChar = (hotspotChar + 1) % 96;
+    if (downPressed) hotspotChar = (hotspotChar + 95) % 96;
+    if (rightPressed && hotspotInput.length()) hotspotInput.remove(hotspotInput.length() - 1);
+
+    if (upPressed || downPressed || rightPressed) {
+        hotspotInputError = false;
+        screenDirty = true;
+    }
+
+    if (leftPressed) {
+        hotspotEdit = HOTSPOT_EDIT_NONE;
+        screenDirty = true;
+        return;
+    }
+
+    if (okPressed) {
+        bool editingSSID = hotspotEdit == HOTSPOT_EDIT_SSID;
+
+        if (hotspotChar == 95) {
+            bool saved = hotspotEdit == HOTSPOT_EDIT_REMOTE
+                ? setRemotePassword(hotspotInput)
+                : editingSSID
+                ? setHotspotCredentials(hotspotInput, wifiStorage.apPassword)
+                : setHotspotCredentials(wifiStorage.apSSID, hotspotInput);
+
+            if (saved) hotspotEdit = HOTSPOT_EDIT_NONE;
+            else hotspotInputError = true;
+        } else if (hotspotInput.length() < (editingSSID ? 32U : 63U)) {
+            hotspotInput += (char)(hotspotChar + 32);
+        }
+
+        screenDirty = true;
+    }
+}
+
+void handleHotspotSettings(bool okPressed, bool upPressed, bool downPressed, bool leftPressed, bool rightPressed) {
+    if (hotspotEdit != HOTSPOT_EDIT_NONE) {
+        handleTextEditor(okPressed, upPressed, downPressed, leftPressed, rightPressed);
+        return;
+    }
+
+    int clients = wifiApStarted ? WiFi.softAPgetStationNum() : 0;
+    if (clients != hotspotClients) { hotspotClients = clients; screenDirty = true; }
+
+    if (upPressed && hotspotSelected > 0) { hotspotSelected--; screenDirty = true; }
+    if (downPressed && hotspotSelected < 3) { hotspotSelected++; screenDirty = true; }
+
+    if (leftPressed) {
+        inHotspotSettings = false;
+        changeMenuLocation(SETTINGS);
+        return;
+    }
+
+    if (okPressed) {
+        if (hotspotSelected == 0) {
+            if (wifiApStarted) stopSelfHostedWiFi();
+            else startSelfHostedWiFi();
+        } else if (hotspotSelected == 1) {
+            wifiStorage.apAutoStart = !wifiStorage.apAutoStart;
+            saveWifiStorage();
+        } else {
+            hotspotEdit = hotspotSelected == 2 ? HOTSPOT_EDIT_SSID : HOTSPOT_EDIT_PASSWORD;
+            hotspotInput = hotspotSelected == 2 ? wifiStorage.apSSID : wifiStorage.apPassword;
+            hotspotChar = 65;
+            hotspotInputError = false;
+        }
+
+        screenDirty = true;
+    }
+}
+
+// --------------------------------------------------
+// REMOTE SETTINGS
+// --------------------------------------------------
+
+void drawRemoteSettings() {
+    if (hotspotEdit != HOTSPOT_EDIT_NONE) { drawTextEditor(); return; }
+
+    display.clearDisplay();
+    display.setTextSize(1);
+    drawWifiTopBar("Remote terminal");
+    display.setTextColor(SH110X_WHITE);
+
+    display.setCursor(3, 14);
+    display.print(hotspotSelected == 0 ? "> " : "  ");
+    display.print(remoteEnabled ? "Remote: [ ON ]" : "Remote: [ OFF ]");
+    display.setCursor(3, 25);
+    display.print(hotspotSelected == 1 ? "> " : "  ");
+    display.print(remotePassword.length() ? "Password: ******" : "Password: not set");
+
+    if (remoteEnabled) {
+        bool connected = WiFi.status() == WL_CONNECTED;
+        display.setCursor(3, 42);
+        if (connected) display.print(WiFi.localIP().toString());
+        else display.print(wifiApStarted ? WiFi.softAPIP().toString() : String("WiFi not connected"));
+        display.setCursor(3, 52);
+        if (connected || wifiApStarted) display.print("/terminal");
+    } else {
+        display.setCursor(3, 56);
+        display.print("OK:Change  L:Back");
+    }
+    display.display();
+}
+
+void handleRemoteSettings(bool okPressed, bool upPressed, bool downPressed, bool leftPressed, bool rightPressed) {
+    if (hotspotEdit != HOTSPOT_EDIT_NONE) {
+        handleTextEditor(okPressed, upPressed, downPressed, leftPressed, rightPressed);
+        return;
+    }
+
+    if (upPressed || downPressed) { hotspotSelected = downPressed ? 1 : 0; screenDirty = true; }
+
+    if (leftPressed) {
+        inRemoteSettings = false;
+        changeMenuLocation(SETTINGS);
+        return;
+    }
+
+    if (okPressed) {
+        // Bez hasla nie da sie wlaczyc zdalnego dostepu: najpierw edytor.
+        if (hotspotSelected == 1 || !setRemoteEnabled(!remoteEnabled)) {
+            hotspotEdit = HOTSPOT_EDIT_REMOTE;
+            hotspotInput = "";
+            hotspotChar = 65;
+            hotspotInputError = false;
+        }
+        screenDirty = true;
+    }
+}
+
+// --------------------------------------------------
 // CALCULATOR
 // --------------------------------------------------
 
@@ -3082,7 +5300,7 @@ void startWifiScan() {
 
     screenDirty = false;
 
-    WiFi.mode(WIFI_STA);
+    enableStationMode();
     WiFi.scanDelete();
     WiFi.scanNetworks(true, false);
 }
@@ -3137,7 +5355,7 @@ void beginWifiConnection(const String& ssid, const String& password) {
     wifiView = WIFI_CONNECTING;
     screenDirty = true;
 
-    WiFi.mode(WIFI_STA);
+    enableStationMode();
     WiFi.disconnect();
 
     WiFi.begin(
@@ -3176,7 +5394,7 @@ void updateWifiConnection() {
 
         wifiConnecting = false;
         wifiSaveSucceeded = false;
-        if (wifiStorage.apAutoStart) startSelfHostedWiFi();
+        if (wifiStorage.apAutoStart && !wifiApStarted) startSelfHostedWiFi();
 
         if (wifiScannerOpen) {
             wifiResultMessage = "Connect failed";
@@ -3299,6 +5517,7 @@ void setup() {
 
     ensureUserDirectories();
 
+    loadRemoteSettings();
 	loadSerialPortSetting();
 
 	if (serialPortEnabled) {
@@ -3364,7 +5583,9 @@ void loop() {
     }
     if (WiFi.status() == WL_CONNECTED) wifiApAutoStartPending = false;
     updateAudioPlayer();
-	updateSerialPort();
+    updateSerialPort();
+    updateScript();
+    updateRemote();
 
     if (inDebugWindow && millis() - debugLastRefresh >= 500) {
         debugLastRefresh = millis();
@@ -3409,7 +5630,7 @@ void loop() {
         server.handleClient();
     }
 
-    if (screenDirty) {
+    if (screenDirty && !programOwnsScreen() && !uiLocked) {
         if (inGame) {
             drawSnakeGame();
         } else if (inCalculator) {
@@ -3422,6 +5643,12 @@ void loop() {
             drawAudioPlayer();
         } else if (inClockApp) {
 			drawClockApp();
+        } else if (inExecutables) {
+            drawExecutables();
+        } else if (inHotspotSettings) {
+            drawHotspotSettings();
+        } else if (inRemoteSettings) {
+            drawRemoteSettings();
         } else if (inSerialSettings) {
             drawSerialSettings();
         } else if (inSerialPortApp) {
@@ -3474,10 +5701,17 @@ void loop() {
     }
 
     bool okPressed = buttonTriggered(0);
-    bool upPressed = buttonTriggered(1, !inGame);
-    bool downPressed = buttonTriggered(2, !inGame);
+    bool upPressed = buttonTriggered(1, !inGame && !programOwnsInput());
+    bool downPressed = buttonTriggered(2, !inGame && !programOwnsInput());
     bool leftPressed = buttonTriggered(3);
-    bool rightPressed = buttonTriggered(4);
+    bool rightPressed = buttonTriggered(4, inHotspotSettings || inRemoteSettings);
+
+    if (uiLocked) return;
+
+    if (programOwnsInput()) {
+        handleProgramButtons(okPressed, upPressed, downPressed, leftPressed, rightPressed);
+        return;
+    }
 
     if (!inSystemInfo && !inDebugWindow &&
         menuLocation == SETTINGS &&
@@ -3556,6 +5790,21 @@ void loop() {
         return;
     }
 	
+    if (inExecutables) {
+        handleExecutables(okPressed, upPressed, downPressed, leftPressed);
+        return;
+    }
+
+    if (inRemoteSettings) {
+        handleRemoteSettings(okPressed, upPressed, downPressed, leftPressed, rightPressed);
+        return;
+    }
+
+    if (inHotspotSettings) {
+        handleHotspotSettings(okPressed, upPressed, downPressed, leftPressed, rightPressed);
+        return;
+    }
+
     if (inSerialSettings) {
         if (leftPressed) {
             inSerialSettings = false;
@@ -3711,7 +5960,7 @@ void loop() {
                         !LittleFS.exists(fileBrowserSelectedFile)) {
                         fileBrowserShowingFile = false;
                     } else if (fileBrowserDeleteSelection == 0 && canDelete) {
-                        if (LittleFS.remove(fileBrowserSelectedFile)) {
+                        if (removeUserPath(fileBrowserSelectedFile)) {
                             fileBrowserShowingFile = false;
                         }
                     } else {
@@ -4290,6 +6539,8 @@ void loop() {
             } else if (selected == 1) {
                 changeMenuLocation(APPS);
             } else if (selected == 2) {
+                openExecutables();
+            } else if (selected == 3) {
                 changeMenuLocation(SETTINGS);
             }
         } else if (menuLocation == GAMES && selected == 0) {
@@ -4330,11 +6581,21 @@ void loop() {
             wifiScannerOpen = true;
             startWifiScan();
         } else if (menuLocation == SETTINGS && selected == 1) {
+            inHotspotSettings = true;
+            hotspotSelected = 0;
+            hotspotEdit = HOTSPOT_EDIT_NONE;
+            screenDirty = true;
+        } else if (menuLocation == SETTINGS && selected == 2) {
             inWebServerSettings = true;
             webSettingsSelected = 0;
             screenDirty = true;
-        } else if (menuLocation == SETTINGS && selected == 2) {
+        } else if (menuLocation == SETTINGS && selected == 3) {
             inSerialSettings = true;
+            screenDirty = true;
+        } else if (menuLocation == SETTINGS && selected == 4) {
+            inRemoteSettings = true;
+            hotspotSelected = 0;
+            hotspotEdit = HOTSPOT_EDIT_NONE;
             screenDirty = true;
         }
     }
