@@ -17,8 +17,8 @@
 #define UP_BTN D7
 
 #define DEBOUNCE_MS 25
-#define HOLD_DELAY 350
-#define REPEAT_INTERVAL 150
+#define HOLD_DELAY 500
+#define REPEAT_INTERVAL 220
 
 #define CELL_SIZE 4
 #define GRID_W 31
@@ -62,8 +62,7 @@ const char* appItems[] = {
     "File Browser",
     "File Uploader",
     "Audio Player",
-    "Clock",
-    "Serial Port"
+    "Clock"
 };
 
 const char* settingsItems[] = {
@@ -111,6 +110,9 @@ struct WifiStorage {
     uint8_t count;
     SavedNetwork networks[MAX_SAVED_NETWORKS];
     char autoConnectSSID[33];
+    char apSSID[33];
+    char apPassword[64];
+    uint8_t apAutoStart;
 };
 
 WifiStorage wifiStorage;
@@ -131,6 +133,7 @@ bool inFileUploader = false;
 bool inAudioPlayer = false;
 bool inClockApp = false;
 bool inSerialPortApp = false;
+bool inSerialSettings = false;
 bool serialPortEnabled = false;
 bool serialPortStarted = false;
 uint32_t serialRxBytes = 0;
@@ -193,6 +196,7 @@ File uploadFile;
 bool uploadFailed = false;
 int uploadCount = 0;
 String uploadErrorMessage = "";
+String uploadDestinationDirectory = "/user/web";
 
 uint8_t calculatorDigits[2][11] = {};
 bool calculatorNegative[2] = {false, false};
@@ -218,6 +222,9 @@ bool wifiScannerOpen = false;
 bool wifiScanning = false;
 bool wifiScanFailed = false;
 bool wifiConnecting = false;
+bool wifiApStarted = false;
+bool wifiApAutoStartPending = false;
+unsigned long wifiApFallbackAt = 0;
 bool wifiPasswordError = false;
 bool wifiSaveSucceeded = false;
 
@@ -356,6 +363,153 @@ void appendSerialDisplayLine(const String& line) {
     }
 }
 
+String serialReadPath(const String& requested) {
+    String path = requested;
+    if (!path.startsWith("/")) path = "/user/" + path;
+    if (!path.startsWith("/user/") && path != "/user") return "";
+    if (path.indexOf("..") >= 0 || path.indexOf('\\') >= 0) return "";
+    return path;
+}
+
+void serialPrintFileList(const String& requestedPath) {
+    String path = serialReadPath(requestedPath);
+    if (path.length() == 0) {
+        Serial.println("ERR: path must be inside /user");
+        return;
+    }
+    Dir dir = LittleFS.openDir(path);
+    Serial.println("NAME\\tTYPE\\tSIZE");
+    while (dir.next()) {
+        String name = dir.fileName();
+        Serial.print(name);
+        Serial.print('\\t');
+        Serial.print(dir.isDirectory() ? "DIR" : "FILE");
+        Serial.print('\\t');
+        Serial.println((unsigned int)dir.fileSize());
+    }
+    Serial.println("OK");
+}
+
+struct SerialCLIArgs {
+    String positional[12];
+    String names[16];
+    String values[16];
+    bool hasValue[16];
+    int positionalCount = 0;
+    int optionCount = 0;
+};
+
+bool tokenizeCLI(const String& input, String tokens[], int& count, String& error) {
+    count = 0;
+    String token;
+    char quote = 0;
+    bool escape = false;
+    bool started = false;
+    for (unsigned int i = 0; i < input.length(); i++) {
+        char c = input[i];
+        if (escape) { token += c; escape = false; started = true; continue; }
+        if (c == '\\' && quote != '\'') { escape = true; started = true; continue; }
+        if (quote) { if (c == quote) quote = 0; else token += c; started = true; continue; }
+        if (c == '\'' || c == '"') { quote = c; started = true; continue; }
+        if (c == ' ' || c == '\t') {
+            if (started) { if (count >= 32) { error = "too many arguments"; return false; } tokens[count++] = token; token = ""; started = false; }
+            continue;
+        }
+        token += c; started = true;
+    }
+    if (escape) token += '\\';
+    if (quote) { error = "unclosed quote"; return false; }
+    if (started) { if (count >= 32) { error = "too many arguments"; return false; } tokens[count++] = token; }
+    return true;
+}
+
+bool parseCLIArgs(String tokens[], int count, int start, SerialCLIArgs& out) {
+    for (int i = start; i < count; i++) {
+        String t = tokens[i];
+        if (t == "--") { for (int j=i+1; j<count; j++) { if(out.positionalCount>=12)return false; out.positional[out.positionalCount++]=tokens[j]; } return true; }
+        if (t.startsWith("--") && t.length()>2) {
+            String name=t.substring(2), value=""; bool has=false; int eq=name.indexOf('=');
+            if(eq>=0){value=name.substring(eq+1);name=name.substring(0,eq);has=true;}
+            else if(i+1<count && !tokens[i+1].startsWith("-")){value=tokens[++i];has=true;}
+            if(out.optionCount>=16 || name.length()==0)return false;
+            out.names[out.optionCount]=name;out.values[out.optionCount]=value;out.hasValue[out.optionCount]=has;out.optionCount++;
+        } else if(t.length()>1 && t[0]=='-' && t[1]!='-') {
+            for(unsigned int k=1;k<t.length();k++){if(out.optionCount>=16)return false;out.names[out.optionCount]=String(t[k]);out.values[out.optionCount]="";out.hasValue[out.optionCount]=false;out.optionCount++;}
+        } else { if(out.positionalCount>=12)return false;out.positional[out.positionalCount++]=t; }
+    }
+    return true;
+}
+
+int cliOptionIndex(const SerialCLIArgs& a,const String& n){for(int i=0;i<a.optionCount;i++)if(a.names[i]==n)return i;return -1;}
+String cliOption(const SerialCLIArgs& a,const String& n,const String& fallback=""){int i=cliOptionIndex(a,n);return i>=0&&a.hasValue[i]?a.values[i]:fallback;}
+bool cliHas(const SerialCLIArgs& a,const String& n){return cliOptionIndex(a,n)>=0;}
+
+bool normalizeUserPath(const String& requested,String& result){
+    result=requested;if(result.length()==0)result="/user";if(!result.startsWith("/"))result="/user/"+result;
+    if((!result.startsWith("/user/")&&result!="/user")||result.indexOf("..")>=0||result.indexOf('\\')>=0)return false;
+    while(result.length()>6&&result.endsWith("/"))result.remove(result.length()-1);return true;
+}
+
+void startSelfHostedWiFi(){
+    if (wifiApStarted) WiFi.softAPdisconnect(true);
+    if(!wifiStorage.apSSID[0])strlcpy(wifiStorage.apSSID,"SHITBOX-SETUP",sizeof(wifiStorage.apSSID));
+    if(strlen(wifiStorage.apPassword)<8)strlcpy(wifiStorage.apPassword,"change-me-2137",sizeof(wifiStorage.apPassword));
+    WiFi.mode(WIFI_AP_STA);wifiApStarted=WiFi.softAP(wifiStorage.apSSID,wifiStorage.apPassword);
+    Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("started"):F("failed"));
+    if(wifiApStarted){Serial.print(F("SSID: "));Serial.println(wifiStorage.apSSID);Serial.print(F("Password: "));Serial.println(wifiStorage.apPassword);Serial.print(F("AP IP: "));Serial.println(WiFi.softAPIP());}
+}
+void stopSelfHostedWiFi(){wifiApAutoStartPending=false;WiFi.softAPdisconnect(true);wifiApStarted=false;WiFi.mode(WIFI_STA);}
+
+void printCLIHelp(const String& topic=""){
+    if(topic==""){Serial.println(F("SHITBOX CLI - command [args] [--key=value] [--key value] [-abc]"));Serial.println(F("Quotes and escapes supported: --ssid=\"My WiFi\""));Serial.println(F("Commands: help status wifi ls cat write mkdir rm uploader"));Serial.println(F("Use help wifi / help uploader for details."));}
+    else if(topic=="wifi"){Serial.println(F("wifi status|scan|connect|disconnect|ap"));Serial.println(F("wifi connect --ssid=\"name\" --password=\"pass\""));Serial.println(F("wifi ap start|stop|status|auto on|off"));Serial.println(F("wifi ap config --ssid=\"SHITBOX-SETUP\" --password=\"min 8 chars\""));}
+    else if(topic=="uploader"){Serial.println(F("uploader on|off|status|path <dir>"));Serial.println(F("uploader path --dir=/user/web"));}
+    else if(topic=="ls")Serial.println(F("ls [path] [--path=/user] [-l]"));
+    else if(topic=="write")Serial.println(F("write <path> \"text with spaces\""));
+    else Serial.println(F("No detailed help for this command."));
+}
+
+void processSerialCommand(String command){
+    command.trim();if(!command.length())return;
+    String tokens[32],error;int count=0;if(!tokenizeCLI(command,tokens,count,error)){Serial.print(F("ERR: "));Serial.println(error);return;}
+    String verb=tokens[0];verb.toLowerCase();SerialCLIArgs a;if(!parseCLIArgs(tokens,count,1,a)){Serial.println(F("ERR: invalid arguments"));return;}
+    String first=a.positionalCount?a.positional[0]:"";String second=a.positionalCount>1?a.positional[1]:"";
+    if(verb=="help"||verb=="?")printCLIHelp(first);
+    else if(verb=="status"){
+        Serial.print(F("Device: "));Serial.println(DEVICE_NAME);Serial.print(F("Firmware: "));Serial.println(FIRMWARE_VERSION);Serial.print(F("Uptime: "));Serial.println(getUptime());Serial.print(F("WiFi: "));Serial.println(getWifiStatusText());Serial.print(F("IP: "));Serial.println(getDeviceIP());Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("ON"):F("OFF"));Serial.print(F("Heap: "));Serial.println(ESP.getFreeHeap());Serial.println(F("OK"));
+    } else if(verb=="wifi"){
+        String action=first;action.toLowerCase();
+        if(action==""||action=="status"){
+            Serial.print(F("Status: "));Serial.println(getWifiStatusText());Serial.print(F("SSID: "));Serial.println(WiFi.status()==WL_CONNECTED?WiFi.SSID():String("none"));Serial.print(F("IP: "));Serial.println(getDeviceIP());Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("ON"):F("OFF"));if(wifiApStarted){Serial.print(F("AP SSID: "));Serial.println(wifiStorage.apSSID);Serial.print(F("AP IP: "));Serial.println(WiFi.softAPIP());}
+        }else if(action=="scan"){
+            Serial.println(F("Scanning..."));int n=WiFi.scanNetworks();if(n<0)Serial.println(F("ERR: scan failed"));else{for(int i=0;i<n;i++){Serial.print(WiFi.SSID(i));Serial.print(F("  "));Serial.print(WiFi.RSSI(i));Serial.print(F(" dBm  "));Serial.println(WiFi.encryptionType(i)==ENC_TYPE_NONE?F("OPEN"):F("SECURED"));}Serial.println(F("OK"));}WiFi.scanDelete();
+        }else if(action=="disconnect"){WiFi.disconnect();Serial.println(F("OK: disconnected"));}
+        else if(action=="connect"){
+            String ssid=cliOption(a,"ssid",cliOption(a,"s"));String pass=cliOption(a,"password",cliOption(a,"p"));if(!ssid.length()&&a.positionalCount>1)ssid=second;if(!pass.length()&&a.positionalCount>2)pass=a.positional[2];if(!ssid.length())Serial.println(F("Usage: wifi connect --ssid=\"name\" --password=\"pass\""));else{beginWifiConnection(ssid,pass);Serial.print(F("Connecting to "));Serial.println(ssid);}
+        }else if(action=="ap"){
+            String sub=second;sub.toLowerCase();
+            if(sub=="start")startSelfHostedWiFi();
+            else if(sub=="stop"){stopSelfHostedWiFi();Serial.println(F("OK: hotspot stopped"));}
+            else if(sub=="status"||sub==""){Serial.print(F("Hotspot: "));Serial.println(wifiApStarted?F("ON"):F("OFF"));Serial.print(F("SSID: "));Serial.println(wifiStorage.apSSID);Serial.print(F("AP IP: "));Serial.println(WiFi.softAPIP());Serial.print(F("Auto fallback: "));Serial.println(wifiStorage.apAutoStart?F("ON"):F("OFF"));}
+            else if(sub=="config"){
+                String ssid=cliOption(a,"ssid",cliOption(a,"s",String(wifiStorage.apSSID)));String pass=cliOption(a,"password",cliOption(a,"p"));if(ssid.length()<1||ssid.length()>32||pass.length()<8||pass.length()>63)Serial.println(F("ERR: SSID 1-32 chars; password 8-63 chars"));else{strlcpy(wifiStorage.apSSID,ssid.c_str(),sizeof(wifiStorage.apSSID));strlcpy(wifiStorage.apPassword,pass.c_str(),sizeof(wifiStorage.apPassword));saveWifiStorage();Serial.println(F("OK: AP credentials saved"));if(wifiApStarted)startSelfHostedWiFi();}
+            }else if(sub=="auto"){String v=a.positionalCount>2?a.positional[2]:"off";v.toLowerCase();wifiStorage.apAutoStart=(v=="on"||v=="true"||v=="1");saveWifiStorage();Serial.println(wifiStorage.apAutoStart?F("OK: fallback ON"):F("OK: fallback OFF"));}
+            else Serial.println(F("Usage: wifi ap start|stop|status|config|auto"));
+        }else Serial.println(F("ERR: unknown wifi action"));
+    }else if(verb=="ls"){
+        String requested=cliOption(a,"path",first.length()?first:String("/user"));String path;if(!normalizeUserPath(requested,path)){Serial.println(F("ERR: path outside /user"));return;}Dir dir=LittleFS.openDir(path);Serial.println(F("NAME\tTYPE\tSIZE"));while(dir.next()){Serial.print(dir.fileName());Serial.print('\t');Serial.print(dir.isDirectory()?F("DIR"):F("FILE"));Serial.print('\t');Serial.println((unsigned int)dir.fileSize());}Serial.println(F("OK"));
+    }else if(verb=="cat"||verb=="rm"||verb=="mkdir"){
+        String requested=cliOption(a,"path",first),path;if(!normalizeUserPath(requested,path)||path=="/user"){Serial.println(F("ERR: invalid path"));return;}
+        if(verb=="cat"){File f=LittleFS.open(path,"r");if(!f||f.isDirectory())Serial.println(F("ERR: cannot open file"));else{while(f.available())Serial.write(f.read());f.close();Serial.println();Serial.println(F("OK"));}}
+        else if(verb=="rm")Serial.println(LittleFS.remove(path)?F("OK: removed"):F("ERR: remove failed"));else Serial.println(LittleFS.mkdir(path)?F("OK: directory created"):F("ERR: mkdir failed"));
+    }else if(verb=="write"){
+        String requested=cliOption(a,"path",first);String content=cliOption(a,"text");if(!content.length()&&a.positionalCount>1){for(int i=1;i<a.positionalCount;i++){if(i>1)content+=' ';content+=a.positional[i];}}String path;if(!normalizeUserPath(requested,path)||!content.length())Serial.println(F("Usage: write <path> \"text\""));else{File f=LittleFS.open(path,"w");if(!f)Serial.println(F("ERR: cannot create file"));else{size_t n=f.print(content);f.close();Serial.println(n==content.length()?F("OK: written"):F("ERR: write failed"));}}
+    }else if(verb=="uploader"){
+        String action=first;action.toLowerCase();if(action=="on"){fileUploaderEnabled=true;startWebServer();Serial.println(F("OK: uploader enabled"));}else if(action=="off"){fileUploaderEnabled=false;Serial.println(F("OK: uploader disabled"));}else if(action=="path"){
+            String requested=cliOption(a,"dir",second.length()?second:String("/user/web")),path;if(!normalizeUserPath(requested,path)||!LittleFS.exists(path))Serial.println(F("ERR: directory must exist inside /user"));else{uploadDestinationDirectory=path;Serial.print(F("OK: path = "));Serial.println(path);}
+        }else{Serial.print(F("Uploader: "));Serial.println(fileUploaderEnabled?F("ON"):F("OFF"));Serial.print(F("Default path: "));Serial.println(uploadDestinationDirectory);}
+    }else Serial.println(F("ERR: unknown command; type help"));
+}
 void updateSerialPort() {
     if (!serialPortEnabled || !serialPortStarted) {
         return;
@@ -373,14 +527,10 @@ void updateSerialPort() {
 
         if (c == '\n') {
             appendSerialDisplayLine(serialLineBuffer);
-
+            processSerialCommand(serialLineBuffer);
             serialLineBuffer = "";
             serialRxLines++;
-
-            if (inSerialPortApp) {
-                screenDirty = true;
-            }
-
+            if (inSerialPortApp) screenDirty = true;
             continue;
         }
 
@@ -393,7 +543,7 @@ void updateSerialPort() {
         }
 
         if ((uint8_t)c >= 32 && (uint8_t)c <= 126) {
-            if (serialLineBuffer.length() < 80) {
+            if (serialLineBuffer.length() < 180) {
                 serialLineBuffer += c;
             } else {
                 serialErrors++;
@@ -572,10 +722,9 @@ void changeMenuLocation(MenuLocation newLocation) {
 
     int itemCount = getMenuItemCount();
 
-    if (selected >= itemCount) {
-        selected = itemCount > 0 ? itemCount - 1 : 0;
-    }
-
+    selected = itemCount > 0 ? constrain(selected, 0, itemCount - 1) : 0;
+    menuScroll[menuLocation] = constrain(menuScroll[menuLocation], 0,
+        max(0, itemCount - 5));
     screenDirty = true;
 }
 
@@ -669,35 +818,29 @@ void drawMenu() {
     int itemCount = getMenuItemCount();
 
     const int visibleItems = 5;
+    if (itemCount <= 0) {
+        selected = 0;
+        menuScroll[menuLocation] = 0;
+    } else {
+        selected = constrain(selected, 0, itemCount - 1);
+        menuScroll[menuLocation] = constrain(menuScroll[menuLocation], 0,
+            max(0, itemCount - visibleItems));
+        if (selected < menuScroll[menuLocation]) {
+            menuScroll[menuLocation] = selected;
+        } else if (selected >= menuScroll[menuLocation] + visibleItems) {
+            menuScroll[menuLocation] = selected - visibleItems + 1;
+        }
+    }
 
-	if (selected < menuScroll[menuLocation]) {
-		menuScroll[menuLocation] = selected;
-	}
-
-	if (selected >= menuScroll[menuLocation] + visibleItems) {
-		menuScroll[menuLocation] = selected - visibleItems + 1;
-	}
-
-	for (int i = 0; i < visibleItems; i++) {
-		int index = menuScroll[menuLocation] + i;
-
-		if (index >= itemCount) {
-			break;
-		}
-
-		int y = 14 + i * 10;
-
-		display.setTextColor(SH110X_WHITE);
-		display.setCursor(4, y + 1);
-
-		display.print(index == selected ? "> " : " ");
-		display.print(getMenuItem(index));
-
-		if (menuLocation == SETTINGS && index == 2) {
-			display.setCursor(100, y + 1);
-			display.print(serialPortEnabled ? "ON" : "OFF");
-		}
-	}
+    for (int i = 0; i < visibleItems; i++) {
+        int index = menuScroll[menuLocation] + i;
+        if (index >= itemCount) break;
+        int y = 14 + i * 10;
+        display.setTextColor(SH110X_WHITE);
+        display.setCursor(4, y + 1);
+        display.print(index == selected ? "> " : "  ");
+        display.print(getMenuItem(index));
+    }
 
     display.display();
 }
@@ -798,6 +941,22 @@ void drawDebugWindow() {
     display.print("UP/DN: Scroll");
     display.setCursor(3, 56);
     display.print("OK:Select L:Back");
+    display.display();
+}
+
+void drawSerialSettings() {
+    display.clearDisplay();
+    drawWifiTopBar("Serial Port");
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(1);
+    display.setCursor(3, 19);
+    display.print("UART0 115200 8N1");
+    display.setCursor(3, 33);
+    display.print(serialPortEnabled ? "> [ ON ]" : "> [ OFF ]");
+    display.setCursor(3, 48);
+    display.print("OK: Toggle");
+    display.setCursor(3, 57);
+    display.print("LEFT: Back");
     display.display();
 }
 
@@ -1264,11 +1423,15 @@ String getUploaderHTML() {
         "<body>"
         "<h1>SHITBOX File Uploader</h1>"
         "<p>Upload files to the device.</p>"
-        "<p>Normal files go to <b>/user/web/</b>. Files ending in <b>.aff</b> go to <b>/user/audio/</b>.</p>"
+        "<p>Choose the destination directory. Uploads are stored in the selected folder.</p>"
         "<p>AFF format: one <code>frequency,duration</code> pair per line.</p>"
         "<p>Files with the same name will be overwritten.</p>"
-        "<form method='POST' action='/upload' enctype='multipart/form-data'>"
+        "<form id='uploadForm' method='POST' action='/upload' enctype='multipart/form-data' onsubmit=\"this.action='/upload?path='+encodeURIComponent(document.getElementById('dest').value)\">"
         "<fieldset>"
+        "<legend>Destination</legend>"
+        "<input id='dest' name='path' value='/user/web' required>"
+        "<button type='button' onclick='browse()'>Browse folders</button>"
+        "<div id='folders'></div>"
         "<legend>Select files</legend>"
         "<input type='file' name='files' multiple required>"
         "<br>"
@@ -1276,12 +1439,26 @@ String getUploaderHTML() {
         "</fieldset>"
         "</form>"
         "<p><a href='/'>Device website</a></p>"
+        "<script>async function browse(){let p=document.getElementById('dest').value||'/user';let r=await fetch('/upload/dirs?path='+encodeURIComponent(p));document.getElementById('folders').innerHTML=await r.text();}</script>"
         "</body>"
         "</html>"
     );
 
+    page.replace("value='/user/web'", String("value='") + htmlEscape(uploadDestinationDirectory) + "'");
     return page;
 }
+
+String uploaderDirectoryHTML(const String& requested) {
+    String path;
+    if (!normalizeUserPath(requested,path) || !LittleFS.exists(path)) path="/user";
+    String html="<p><b>Current:</b> "+htmlEscape(path)+"</p><ul>";
+    if(path!="/user"){int slash=path.lastIndexOf('/');String parent=slash<=5?"/user":path.substring(0,slash);html+="<li><a href='#' onclick=\"document.getElementById('dest').value='"+htmlEscape(parent)+"';return false;\">..</a></li>";}
+    Dir dir=LittleFS.openDir(path);
+    while(dir.next()){if(dir.isDirectory()){String name=dir.fileName();int slash=name.lastIndexOf('/');if(slash>=0)name=name.substring(slash+1);String child=path+"/"+name;html+="<li><a href='#' onclick=\"document.getElementById('dest').value='"+htmlEscape(child)+"';return false;\">"+htmlEscape(name)+"/</a></li>";}}
+    html+="</ul>";return html;
+}
+
+void handleUploaderDirectories(){if(!fileUploaderEnabled){server.send(403,"text/plain","Uploader disabled");return;}server.send(200,"text/html; charset=utf-8",uploaderDirectoryHTML(server.arg("path")));}
 
 void handleUploaderPage() {
     if (!fileUploaderEnabled) {
@@ -1346,9 +1523,14 @@ void handleUploadData() {
         String lowerFilename = filename;
         lowerFilename.toLowerCase();
 
-        String destination = lowerFilename.endsWith(".aff")
-            ? "/user/audio/" + filename
-            : "/user/web/" + filename;
+        String destinationDirectory;
+        String requestedDirectory = server.arg("path");
+        if (!normalizeUserPath(requestedDirectory.length() ? requestedDirectory : uploadDestinationDirectory, destinationDirectory) || !LittleFS.exists(destinationDirectory)) {
+            uploadFailed = true;
+            uploadErrorMessage = "Invalid destination directory";
+            return;
+        }
+        String destination = destinationDirectory + "/" + filename;
 
         if (uploadFile) {
             uploadFile.close();
@@ -1457,6 +1639,7 @@ void registerWebRoutes() {
     });
 
     server.on("/upload", HTTP_GET, handleUploaderPage);
+    server.on("/upload/dirs", HTTP_GET, handleUploaderDirectories);
 
     server.on(
         "/upload",
@@ -1863,6 +2046,12 @@ void drawFileUploader() {
 
         display.setCursor(3, 40);
         display.print("Path: /upload");
+    } else if (wifiApStarted) {
+        display.setCursor(3, 27);
+        display.print("AP:");
+        display.print(wifiStorage.apSSID);
+        display.setCursor(3, 39);
+        display.print(WiFi.softAPIP().toString());
     } else {
         display.setCursor(3, 31);
         display.print("WiFi not connected");
@@ -1877,7 +2066,7 @@ void drawFileUploader() {
 void openFileUploader() {
     inFileUploader = true;
 
-    if (fileUploaderEnabled && WiFi.status() == WL_CONNECTED) {
+    if (fileUploaderEnabled && (WiFi.status() == WL_CONNECTED || wifiApStarted)) {
         startWebServer();
     }
 
@@ -2492,6 +2681,9 @@ void loadWifiStorage() {
         wifiStorage.magic = EEPROM_MAGIC;
         wifiStorage.count = 0;
         wifiStorage.autoConnectSSID[0] = '\0';
+        strlcpy(wifiStorage.apSSID, "SHITBOX-SETUP", sizeof(wifiStorage.apSSID));
+        strlcpy(wifiStorage.apPassword, "change-me-2137", sizeof(wifiStorage.apPassword));
+        wifiStorage.apAutoStart = 1;
 
         saveWifiStorage();
     } else {
@@ -2499,9 +2691,12 @@ void loadWifiStorage() {
             sizeof(wifiStorage.autoConnectSSID) - 1
         ] = '\0';
 
-        if ((uint8_t)wifiStorage.autoConnectSSID[0] == 0xFF) {
-            wifiStorage.autoConnectSSID[0] = '\0';
-        }
+        if ((uint8_t)wifiStorage.autoConnectSSID[0] == 0xFF) wifiStorage.autoConnectSSID[0] = '\0';
+        wifiStorage.apSSID[sizeof(wifiStorage.apSSID)-1] = '\0';
+        wifiStorage.apPassword[sizeof(wifiStorage.apPassword)-1] = '\0';
+        if (!wifiStorage.apSSID[0] || (uint8_t)wifiStorage.apSSID[0] == 0xFF) strlcpy(wifiStorage.apSSID, "SHITBOX-SETUP", sizeof(wifiStorage.apSSID));
+        if (strlen(wifiStorage.apPassword)<8 || (uint8_t)wifiStorage.apPassword[0] == 0xFF) strlcpy(wifiStorage.apPassword, "change-me-2137", sizeof(wifiStorage.apPassword));
+        if (wifiStorage.apAutoStart>1 || wifiStorage.apAutoStart==0xFF) wifiStorage.apAutoStart=1;
     }
 }
 
@@ -2981,6 +3176,7 @@ void updateWifiConnection() {
 
         wifiConnecting = false;
         wifiSaveSucceeded = false;
+        if (wifiStorage.apAutoStart) startSelfHostedWiFi();
 
         if (wifiScannerOpen) {
             wifiResultMessage = "Connect failed";
@@ -3113,6 +3309,10 @@ void setup() {
     WiFi.setSleepMode(WIFI_NONE_SLEEP);
     WiFi.setAutoReconnect(true);
     startSavedAutoConnect();
+    if (wifiStorage.apAutoStart) {
+        wifiApFallbackAt = millis() + (wifiStorage.autoConnectSSID[0] ? WIFI_CONNECT_TIMEOUT : 1500);
+        wifiApAutoStartPending = true;
+    }
 
     drawWelcome();
     welcomeStart = millis();
@@ -3155,8 +3355,15 @@ void loop() {
     }
 
     updateWifiScan();
-	updateWifiConnection();
-	updateAudioPlayer();
+    updateWifiConnection();
+    if (wifiApAutoStartPending && !wifiApStarted &&
+        (long)(millis() - wifiApFallbackAt) >= 0 &&
+        WiFi.status() != WL_CONNECTED && !wifiConnecting) {
+        wifiApAutoStartPending = false;
+        if (wifiStorage.apAutoStart) startSelfHostedWiFi();
+    }
+    if (WiFi.status() == WL_CONNECTED) wifiApAutoStartPending = false;
+    updateAudioPlayer();
 	updateSerialPort();
 
     if (inDebugWindow && millis() - debugLastRefresh >= 500) {
@@ -3215,9 +3422,11 @@ void loop() {
             drawAudioPlayer();
         } else if (inClockApp) {
 			drawClockApp();
-		} else if (inSerialPortApp) {
-			drawSerialPortApp();
-		} else if (inWebServerSettings) {
+        } else if (inSerialSettings) {
+            drawSerialSettings();
+        } else if (inSerialPortApp) {
+            drawSerialPortApp();
+        } else if (inWebServerSettings) {
             drawWebServerSettings();
         } else if (inDebugWindow) {
             drawDebugWindow();
@@ -3347,6 +3556,19 @@ void loop() {
         return;
     }
 	
+    if (inSerialSettings) {
+        if (leftPressed) {
+            inSerialSettings = false;
+            changeMenuLocation(SETTINGS);
+            return;
+        }
+        if (okPressed) {
+            setSerialPortEnabled(!serialPortEnabled);
+            screenDirty = true;
+        }
+        return;
+    }
+
 	if (inSerialPortApp) {
 		if (leftPressed) {
 			inSerialPortApp = false;
@@ -3455,7 +3677,7 @@ void loop() {
         if (okPressed) {
             fileUploaderEnabled = !fileUploaderEnabled;
 
-            if (fileUploaderEnabled && WiFi.status() == WL_CONNECTED) {
+            if (fileUploaderEnabled && (WiFi.status() == WL_CONNECTED || wifiApStarted)) {
                 startWebServer();
             }
 
@@ -4111,12 +4333,9 @@ void loop() {
             inWebServerSettings = true;
             webSettingsSelected = 0;
             screenDirty = true;
-		} else if (menuLocation == SETTINGS && selected == 2) {
-			setSerialPortEnabled(!serialPortEnabled);
-			screenDirty = true;
-        } else if (menuLocation == APPS && selected == 5) {
-			inSerialPortApp = true;
-			screenDirty = true;
-		}
+        } else if (menuLocation == SETTINGS && selected == 2) {
+            inSerialSettings = true;
+            screenDirty = true;
+        }
     }
 }
